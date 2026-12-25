@@ -41,6 +41,7 @@ Forked from [yuin/gopher-lua](https://github.com/yuin/gopher-lua), `gluavm` serv
 - **Flat two-part `LTable` with inline caches**: dense array storage, unified open-addressing hash table, negative metamethod bitmask caching, per-`LState` field inline caches, and pointer-free `pairs`/`ipairs` iteration cursor caches.
 - **Fast-path built-in dispatch**: streamlined execution paths for high-frequency `base`, `math`, `string`, and `table` functions.
 - **Optional unboxed host boundary APIs**: `PushNumber`, `GetNumber`, `PushString`, `GetString`, `PushBool`, `GetBool`, `PushNil`, and `GetType` eliminate interface boxing across tight Go ↔ Lua call loops.
+- **Hardened Lua 5.1 correctness and runtime safety**: fixes a number of long-standing upstream `gopher-lua` bugs—including silent data corruption in parallel assignments (`t[i], x = x, t[i]`) and `and` short-circuit assignments, `pcall`/`break` upvalue-lifecycle corruption, and Go host panics in `CallByParam`, traceback formatting, and coroutine lifecycle edge cases—verified by property-based tests and fuzzing (see [docs/upstream-bugs.md](docs/upstream-bugs.md)).
 
 ## Performance
 
@@ -75,6 +76,23 @@ With the optional unboxed Go APIs (`PushNumber` / `GetNumber`):
 |---|---:|---:|---:|---|
 | `GoAPI_LuaCallsGoUnboxed` | `63.42µ` (`21.5Ki, 1054`) | `25.49µ` | **2.49x** | **`0 B/op, 0 allocs/op`** |
 | `GoAPI_GoCallsLuaUnboxed` | `51.73n` (`15 B, 1`) | `27.43n` | **1.89x** | **`0 B/op, 0 allocs/op`** |
+
+### Third-party Lua benchmarks (vs `gopher-lua` and native C Lua 5.1.5)
+
+Measured on the same 8 P-cores (3-round median, SHA-256 output verified across engines) using standard open-source Lua benchmark scripts from **The Computer Language Benchmarks Game (CLBG)** and **SciMark 2.0**:
+
+| Suite | `Lua 5.1.5` (C) | `gopher-lua` (`75f4976`) | `gluavm` | `gluavm` vs `gopher-lua` | `gluavm` vs `Lua 5.1.5` |
+|---|---:|---:|---:|---:|---:|
+| **CLBG (11 matching scripts, geomean)**\* | `1.00x` | `0.33x` | **`0.71x`** | **2.12x** | **71%** (`73%` incl. `fannkuch`) |
+| `partialsums` (`2000000`) | `0.512s` | `0.931s` | **`0.361s`** | **2.58x** | **1.42x** |
+| `fannkuch` (`9`)\* | `0.196s` | *(wrong output)* | **`0.210s`** | *(fixed)* | **94%** |
+| `spectral-norm` (`600`) | `0.556s` | `2.359s` | **`0.799s`** | **2.95x** | **70%** |
+| `nbody` (`300000`) | `0.521s` | `2.558s` | **`0.871s`** | **2.94x** | **60%** |
+| `mandelbrot` (`800`) | `0.378s` | `1.293s` | **`0.468s`** | **2.76x** | **81%** |
+| `binary-trees` (`13`) | `0.458s` | `0.815s` | **`0.517s`** | **1.58x** | **88%** |
+| **SciMark 2.0 (`-small`, composite MFLOPS)** | `86.27` | `29.65` | **`70.36`** | **2.37x** | **82%** |
+
+\* Upstream `gopher-lua` produces an incorrect result on `fannkuch` due to a parallel-assignment compiler bug (see [docs/upstream-bugs.md](docs/upstream-bugs.md#11-parallel-assignment-silently-corrupts-data)); `gluavm` matches Lua 5.1.5 bit-for-bit on all 12 scripts.
 
 Run the benchmark suite yourself:
 
@@ -504,6 +522,17 @@ Package-level defaults (`lua.RegistrySize`, `lua.RegistryGrowStep`, `lua.CallSta
 - **Other notes**:
   - `collectgarbage()` ignores arguments and invokes Go's `runtime.GC()`.
   - `file:setvbuf` does not support line buffering; daylight saving time is not supported.
+
+### Notable fixes over upstream `gopher-lua`
+
+In addition to performance improvements, `gluavm` fixes a number of correctness and crash bugs present in upstream `gopher-lua` (`75f4976`), including:
+
+- Parallel-assignment conflict corruption (`t[i], x = x, t[i]`, `o.x, a = a, b`) and `and` short-circuit assignment retaining stale values.
+- `pcall`/`xpcall` error recovery prematurely closing active outer upvalues, and `break` out of nested blocks skipping upvalue closure.
+- Unrecovered Go host panics on empty-string function names during traceback formatting, `CallByParam(Protect: true)` / `GPCall` argument push overflows, coroutine tail-calling `coroutine.yield`, and resuming `"normal"` ancestor coroutines.
+- Coroutine `wrap` error thread-state corruption, dead-coroutine `Resume` call-stack frame leaks, and `table.remove` mishandling trailing `nil`s.
+
+See [docs/upstream-bugs.md](docs/upstream-bugs.md) for minimal reproducers, 3-way comparisons against Lua 5.1.5, and known upstream behaviors currently preserved for compatibility.
 
 ### Operational invariants for Go embedders
 
