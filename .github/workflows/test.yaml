@@ -1,28 +1,65 @@
-on: [push, pull_request]
-name: test
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        go-version: [1.24.x, 1.25.x]
-        platform: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.platform }}
+        go-version: ["1.23.x", "1.24.x"]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-    - name: Install Go
-      uses: actions/setup-go@v4
-      with:
-        go-version: ${{ matrix.go-version }}
-    - name: Checkout code
-      uses: actions/checkout@v3
-    - name: Run tests
-      run: go test -v ./... -covermode=count -coverprofile=coverage.out -coverpkg=$(go list ./... | sed 's/\n/,/g')
-    - name: Install goveralls
-      if: "matrix.platform == 'ubuntu-latest'"
-      run: go install github.com/mattn/goveralls@latest
-    - name: Send coverage
-      if: "matrix.platform == 'ubuntu-latest'"
-      env:
-        COVERALLS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        $(go env GOPATH)/bin/goveralls -coverprofile=coverage.out -service=github
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go-version }}
+
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest' && matrix.go-version == '1.24.x'
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test with checkptr
+        run: go test -count=1 -gcflags=all=-d=checkptr ./...
+
+      - name: Test with race detector
+        if: matrix.os != 'windows-latest'
+        run: go test -race -count=1 ./...
+
+      - name: Test 32-bit (386)
+        if: matrix.os == 'windows-latest' && matrix.go-version == '1.24.x'
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = '0'
+          $env:GOARCH = '386'
+          go test -count=1 ./...
+
+      - name: Build 32-bit Linux (386)
+        if: matrix.os == 'ubuntu-latest' && matrix.go-version == '1.24.x'
+        shell: bash
+        run: CGO_ENABLED=0 GOARCH=386 go build ./...
+
+      - name: Benchmark smoke test
+        if: matrix.os == 'ubuntu-latest' && matrix.go-version == '1.24.x'
+        shell: bash
+        run: go test -run='^$' -bench='^Benchmark(VM|GoAPI)_' -benchtime=1x .
