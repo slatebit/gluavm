@@ -44,37 +44,37 @@ Forked from [yuin/gopher-lua](https://github.com/yuin/gopher-lua), `gluavm` serv
 
 ## Performance
 
-Measured back-to-back against upstream `yuin/gopher-lua` (`75f4976`) on Windows amd64 (`13th Gen Intel Core i9-13900HX`, Go 1.23, `benchstat` over 6 runs with `-benchtime=300ms`; all 19 core VM benchmarks `p=0.002`):
+Measured back-to-back against upstream `yuin/gopher-lua` (`75f4976`) on Windows amd64 (`13th Gen Intel Core i9-13900HX`, pinned to all 8 P-cores / `GOMAXPROCS=16`, Go 1.23.8, `benchstat` over 6 runs with `-benchtime=300ms`; all 19 core VM benchmarks `p=0.002`):
 
 | Benchmark | `gopher-lua` (`sec/op`) | `gluavm` (`sec/op`) | Speedup | `gopher-lua` → `gluavm` (`B/op`, `allocs/op`) |
 |---|---:|---:|---:|---|
-| `VM_IPairs` | `128.45µ` | `17.88µ` | **-86.08% (7.18x)** | `23.3Ki, 2030` → **`0 B, 0`** |
-| `VM_Pairs` | `498.32µ` | `90.71µ` | **-81.80% (5.49x)** | `24.9Ki, 99` → **`0 B, 0`** |
-| `VM_TableCreatePopulate` | `651.3µ` | `158.0µ` | **-75.74% (4.12x)** | `476.4Ki, 8092` → `226.6Ki, 1000` (-87.6%) |
-| `VM_NumericForWithContext` | `446.2µ` | `142.4µ` | **-68.08% (3.13x)** | `232.3Ki, 929` → **`0 B, 0`** |
-| `VM_MathCalls` | `502.1µ` | `161.6µ` | **-67.82% (3.11x)** | `91.7Ki, 6179` → **`0 B, 0`** |
-| `VM_BuiltinCalls` | `629.9µ` | `210.3µ` | **-66.61% (3.00x)** | `67.3Ki, 3144` → **`0 B, 0`** |
-| `VM_MetatableAdd` | `563.3µ` | `201.6µ` | **-64.21% (2.79x)** | `403.7Ki, 5552` → `148.4Ki, 1000` (-82.0%) |
-| `VM_SmallTableFields` | `795.8µ` | `286.1µ` | **-64.05% (2.78x)** | `76.2Ki, 304` → **`0 B, 0`** |
-| `VM_NumericForSum` | `343.9µ` | `130.6µ` | **-62.02% (2.63x)** | `232.3Ki, 929` → **`0 B, 0`** |
-| `VM_StringOps` | `177.36µ` | `68.29µ` | **-61.50% (2.60x)** | `33.2Ki, 1570` → **`0 B, 0`** |
-| `VM_MetatableIndex` | `253.0µ` | `128.7µ` | **-49.13% (1.97x)** | `37.1Ki, 148` → **`0 B, 0`** |
-| `VM_ArrayReadWrite` | `96.70µ` | `50.23µ` | **-48.06% (1.93x)** | `29.3Ki, 117` → **`0 B, 0`** |
-| `VM_CallDense` | `190.0µ` | `105.4µ` | **-44.55% (1.80x)** | `44.8Ki, 179` → **`0 B, 0`** |
-| `VM_NumericArith` | `1216.3µ` | `682.2µ` | **-43.91% (1.78x)** | `388.6Ki, 6398` → **`0 B, 0`** |
-| `VM_TailCall` | `71.93µ` | `41.33µ` | **-42.54% (1.74x)** | `14.6Ki, 58` → **`0 B, 0`** |
-| `VM_ClosureUpvalue` | `220.6µ` | `130.5µ` | **-40.83% (1.69x)** | `44.9Ki, 179` → **`0 B, 0`** |
-| `VM_Fib20` | `1.839m` | `1.089m` | **-40.81% (1.69x)** | `704 B, 2` → **`0 B, 0`** |
-| `VM_LuaCallsGo` | `129.38µ` | `76.67µ` | **-40.74% (1.69x)** | `21.5Ki, 1054` → `7.8Ki, 1000` |
-| `VM_GoCallsLua` | `101.75n` | `78.14n` | **-23.20% (1.30x)** | `15 B, 1` → `8 B, 0` |
-| **Geomean (19 VM benchmarks)** | **`221.0µ`** | **`61.02µ`** | **-59.83% (~2.49x)** | **15/19 at `0 B/op, 0 allocs/op`** |
+| `VM_IPairs` | `68.73µ` | `6.93µ` | **-89.91% (9.91x)** | `23.3Ki, 2030` → **`0 B, 0`** |
+| `VM_Pairs` | `291.42µ` | `33.04µ` | **-88.66% (8.82x)** | `24.9Ki, 99` → **`0 B, 0`** |
+| `VM_TableCreatePopulate` | `329.13µ` | `82.84µ` | **-74.83% (3.97x)** | `476.4Ki, 8092` → `210.9Ki, 1000` (-55.7% B, -87.6% allocs) |
+| `VM_BuiltinCalls` | `345.43µ` | `87.98µ` | **-74.53% (3.93x)** | `67.3Ki, 3144` → **`0 B, 0`** |
+| `VM_SmallTableFields` | `445.3µ` | `120.4µ` | **-72.95% (3.70x)** | `76.2Ki, 304` → **`0 B, 0`** |
+| `VM_MathCalls` | `260.98µ` | `72.27µ` | **-72.31% (3.61x)** | `91.7Ki, 6179` → **`0 B, 0`** |
+| `VM_MetatableAdd` | `307.07µ` | `89.27µ` | **-70.93% (3.44x)** | `403.7Ki, 5552` → `132.8Ki, 1000` (-67.1% B, -82.0% allocs) |
+| `VM_StringOps` | `95.57µ` | `28.25µ` | **-70.44% (3.38x)** | `33.2Ki, 1570` → **`0 B, 0`** |
+| `VM_NumericForSum` | `174.95µ` | `53.72µ` | **-69.29% (3.26x)** | `232.3Ki, 929` → **`0 B, 0`** |
+| `VM_NumericForWithContext` | `195.77µ` | `60.68µ` | **-69.00% (3.23x)** | `232.3Ki, 929` → **`0 B, 0`** |
+| `VM_CallDense` | `115.56µ` | `47.35µ` | **-59.03% (2.44x)** | `44.8Ki, 179` → **`0 B, 0`** |
+| `VM_MetatableIndex` | `136.15µ` | `56.59µ` | **-58.43% (2.41x)** | `37.1Ki, 148` → **`0 B, 0`** |
+| `VM_Fib20` | `1.036m` | `454.9µ` | **-56.10% (2.28x)** | `704 B, 2` → **`0 B, 0`** |
+| `VM_NumericArith` | `677.5µ` | `307.4µ` | **-54.63% (2.20x)** | `388.6Ki, 6398` → **`0 B, 0`** |
+| `VM_TailCall` | `36.54µ` | `17.04µ` | **-53.37% (2.14x)** | `14.6Ki, 58` → **`0 B, 0`** |
+| `VM_ArrayReadWrite` | `49.01µ` | `22.96µ` | **-53.15% (2.13x)** | `29.3Ki, 117` → **`0 B, 0`** |
+| `VM_ClosureUpvalue` | `119.23µ` | `60.96µ` | **-48.87% (1.96x)** | `44.9Ki, 179` → **`0 B, 0`** |
+| `VM_LuaCallsGo` | `63.42µ` | `35.77µ` | **-43.59% (1.77x)** | `21.5Ki, 1054` → `7.8Ki, 1000` |
+| `VM_GoCallsLua` | `51.73n` | `39.71n` | **-23.22% (1.30x)** | `15 B, 1` → `8 B, 0` |
+| **Geomean (19 VM benchmarks)** | **`117.3µ`** | **`38.77µ`** | **-66.94% (~3.03x)** | **15/19 at `0 B/op, 0 allocs/op`** |
 
 With the optional unboxed Go APIs (`PushNumber` / `GetNumber`):
 
 | Benchmark | `gopher-lua` (boxed) | `gluavm` (unboxed) | Speedup | Allocations |
 |---|---:|---:|---:|---|
-| `GoAPI_LuaCallsGoUnboxed` | `129.38µ` (`21.5Ki, 1054`) | `56.44µ` | **2.29x** | **`0 B/op, 0 allocs/op`** |
-| `GoAPI_GoCallsLuaUnboxed` | `101.75n` (`15 B, 1`) | `53.16n` | **1.91x** | **`0 B/op, 0 allocs/op`** |
+| `GoAPI_LuaCallsGoUnboxed` | `63.42µ` (`21.5Ki, 1054`) | `25.49µ` | **2.49x** | **`0 B/op, 0 allocs/op`** |
+| `GoAPI_GoCallsLuaUnboxed` | `51.73n` (`15 B, 1`) | `27.43n` | **1.89x** | **`0 B/op, 0 allocs/op`** |
 
 Run the benchmark suite yourself:
 

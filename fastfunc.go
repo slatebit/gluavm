@@ -4,7 +4,7 @@ import (
 	"math"
 )
 
-// Fast function IDs (inspired by LuaJIT's FF_* fast functions).
+// Fast function IDs for direct VM dispatch.
 const (
 	ffNone uint8 = iota
 	ffType
