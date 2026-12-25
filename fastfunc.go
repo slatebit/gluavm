@@ -44,7 +44,7 @@ const (
 	ffTableRemove
 )
 
-func finishFastFunc1(reg *registry, regArr []Value, RA, nargs, nret int, res Value) bool {
+func finishFastFunc1(reg *registry, regArr []tvalue, RA, nargs, nret int, res tvalue) bool {
 	if nret == 1 {
 		regArr[RA] = res
 		for i := 1; i <= nargs; i++ {
@@ -81,7 +81,7 @@ func finishFastFunc1(reg *registry, regArr []Value, RA, nargs, nret int, res Val
 	return true
 }
 
-func finishFastFuncNum(reg *registry, regArr []Value, RA, nargs, nret int, n LNumber) bool {
+func finishFastFuncNum(reg *registry, regArr []tvalue, RA, nargs, nret int, n LNumber) bool {
 	if nret == 1 {
 		setSlotNumber(&regArr[RA], n)
 		for i := 1; i <= nargs; i++ {
@@ -118,7 +118,7 @@ func finishFastFuncNum(reg *registry, regArr []Value, RA, nargs, nret int, n LNu
 	return true
 }
 
-func finishFastFunc0(reg *registry, regArr []Value, RA, nargs, nret int) bool {
+func finishFastFunc0(reg *registry, regArr []tvalue, RA, nargs, nret int) bool {
 	if nret == 0 {
 		for i := 0; i <= nargs; i++ {
 			setSlotNil(&regArr[RA+i])
@@ -146,7 +146,7 @@ func finishFastFunc0(reg *registry, regArr []Value, RA, nargs, nret int) bool {
 	return true
 }
 
-func execFastFunc(L *LState, fn *LFunction, reg *registry, regArr []Value, RA, nargs, nret int) bool {
+func execFastFunc(L *LState, fn *LFunction, reg *registry, regArr []tvalue, RA, nargs, nret int) bool {
 	switch fn.ffid {
 	case ffType:
 		if nargs < 1 || regArr[RA+1].isExternal() {
@@ -236,7 +236,7 @@ func execFastFunc(L *LState, fn *LFunction, reg *registry, regArr []Value, RA, n
 		if nargs < 1 || nret != 3 || !regArr[RA+1].isTable() {
 			return false
 		}
-		regArr[RA] = fn.Upvalues[0].ValueV()
+		regArr[RA] = fn.Upvalues[0].valueV()
 		// regArr[RA+1] is already tb
 		setSlotNil(&regArr[RA+2])
 		for i := 3; i <= nargs; i++ {
@@ -248,7 +248,7 @@ func execFastFunc(L *LState, fn *LFunction, reg *registry, regArr []Value, RA, n
 		if nargs < 1 || nret != 3 || !regArr[RA+1].isTable() {
 			return false
 		}
-		regArr[RA] = fn.Upvalues[0].ValueV()
+		regArr[RA] = fn.Upvalues[0].valueV()
 		// regArr[RA+1] is already tb
 		setSlotNumber(&regArr[RA+2], 0)
 		for i := 3; i <= nargs; i++ {

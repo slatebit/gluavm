@@ -44,7 +44,7 @@ type FunctionProto struct {
 	stringConstants []string
 	strConstHashes  []uint32
 	numConstants    []LNumber
-	kvals           []Value
+	kvals           []tvalue
 	icID            uint64
 	cacheReady      uint32
 }
@@ -57,18 +57,18 @@ type Upvalue struct {
 	next   *Upvalue
 	reg    *registry
 	index  int
-	value  Value
+	value  tvalue
 	closed bool
 }
 
-func (uv *Upvalue) ValueV() Value {
+func (uv *Upvalue) valueV() tvalue {
 	if uv.closed || uv.reg == nil {
 		return uv.value
 	}
 	return uv.reg.array[uv.index]
 }
 
-func (uv *Upvalue) SetValueV(value Value) {
+func (uv *Upvalue) setValueV(value tvalue) {
 	if uv.closed || uv.reg == nil {
 		uv.value = value
 	} else {
@@ -77,15 +77,15 @@ func (uv *Upvalue) SetValueV(value Value) {
 }
 
 func (uv *Upvalue) Value() LValue {
-	return valToLValue(uv.ValueV())
+	return valToLValue(uv.valueV())
 }
 
 func (uv *Upvalue) SetValue(value LValue) {
-	uv.SetValueV(valFromLValue(value))
+	uv.setValueV(valFromLValue(value))
 }
 
 func (uv *Upvalue) Close() {
-	value := uv.ValueV()
+	value := uv.valueV()
 	uv.closed = true
 	uv.value = value
 }
@@ -123,7 +123,7 @@ func newFunctionProto(name string) *FunctionProto {
 		stringConstants: make([]string, 0, 32),
 		strConstHashes:  make([]uint32, 0, 32),
 		numConstants:    make([]LNumber, 0, 32),
-		kvals:           make([]Value, 0, 32),
+		kvals:           make([]tvalue, 0, 32),
 	}
 }
 
@@ -148,7 +148,7 @@ func (fp *FunctionProto) initConstCacheSlow() {
 		sc := make([]string, n)
 		sh := make([]uint32, n)
 		nc := make([]LNumber, n)
-		kv := make([]Value, n)
+		kv := make([]tvalue, n)
 		for i, clv := range fp.Constants {
 			switch v := clv.(type) {
 			case LString:

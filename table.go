@@ -78,7 +78,7 @@ func nextPow2ForLoad(n int) int {
 type valueArraySorter struct {
 	L      *LState
 	Fn     *LFunction
-	Values []Value
+	Values []tvalue
 }
 
 func (lv valueArraySorter) Len() int {
@@ -149,7 +149,7 @@ func newLTableWithID(acap int, hcap int, id uint64) *LTable {
 		nomm:      0xff,
 	}
 	if acap != 0 {
-		tb.array = make([]Value, 0, acap)
+		tb.array = make([]tvalue, 0, acap)
 	}
 	if hcap != 0 {
 		tb.initStrNodes(nextPow2ForLoad(hcap))
@@ -249,14 +249,14 @@ func fastMMFlag(key string) uint8 {
 
 // fastMetaV looks up a fast metamethod in a metatable using write-maintained
 // negative caching (pure read-only, safe for concurrent read-only metatable sharing).
-func (mt *LTable) fastMetaV(flag uint8, name string, hash uint32) Value {
+func (mt *LTable) fastMetaV(flag uint8, name string, hash uint32) tvalue {
 	if (mt.nomm & flag) != 0 {
 		return valNil
 	}
 	return mt.rawGetStringHashV(name, hash)
 }
 
-func (tb *LTable) rawGetStringHashV(key string, h uint32) Value {
+func (tb *LTable) rawGetStringHashV(key string, h uint32) tvalue {
 	nodes := tb.strNodes
 	if len(nodes) == 0 {
 		return valNil
@@ -280,7 +280,7 @@ func (tb *LTable) rawGetStringHashV(key string, h uint32) Value {
 }
 
 // rawGetStringHashIC looks up key and returns (val, slot, hit).
-func (tb *LTable) rawGetStringHashIC(key string, h uint32) (Value, uint32, bool) {
+func (tb *LTable) rawGetStringHashIC(key string, h uint32) (tvalue, uint32, bool) {
 	nodes := tb.strNodes
 	if len(nodes) == 0 {
 		return valNil, 0, false
@@ -305,7 +305,7 @@ func (tb *LTable) rawGetStringHashIC(key string, h uint32) (Value, uint32, bool)
 
 // rawSetStringHashV writes value and returns (slot, existed), where existed is
 // true only when updating an already-live slot in-place without changing tb.ver.
-func (tb *LTable) rawSetStringHashV(key string, h uint32, value Value) (uint32, bool) {
+func (tb *LTable) rawSetStringHashV(key string, h uint32, value tvalue) (uint32, bool) {
 	if len(key) >= 4 && key[0] == '_' && key[1] == '_' {
 		if flag := fastMMFlag(key); flag != 0 {
 			if value.isNil() {
@@ -408,7 +408,7 @@ func (tb *LTable) rawSetStringHashV(key string, h uint32, value Value) (uint32, 
 	}
 }
 
-func (tb *LTable) rawGetAnyV(key Value) Value {
+func (tb *LTable) rawGetAnyV(key tvalue) tvalue {
 	nodes := tb.anyNodes
 	if len(nodes) == 0 {
 		return valNil
@@ -432,7 +432,7 @@ func (tb *LTable) rawGetAnyV(key Value) Value {
 	}
 }
 
-func (tb *LTable) rawPopAnyV(key Value) (Value, bool) {
+func (tb *LTable) rawPopAnyV(key tvalue) (tvalue, bool) {
 	nodes := tb.anyNodes
 	if len(nodes) == 0 {
 		return valNil, false
@@ -470,7 +470,7 @@ func (tb *LTable) rawPopAnyV(key Value) (Value, bool) {
 	}
 }
 
-func (tb *LTable) rawSetAnyV(key Value, value Value) {
+func (tb *LTable) rawSetAnyV(key tvalue, value tvalue) {
 	if key.ptr == nil && key.bits == 0x8000000000000000 {
 		key.bits = 0
 	}
@@ -576,7 +576,7 @@ func (tb *LTable) rawSetAnyV(key Value, value Value) {
 	}
 }
 
-func (tb *LTable) updateExistingAnyIntV(key int, value Value) bool {
+func (tb *LTable) updateExistingAnyIntV(key int, value tvalue) bool {
 	nodes := tb.anyNodes
 	if len(nodes) == 0 {
 		return false
@@ -602,7 +602,7 @@ func (tb *LTable) updateExistingAnyIntV(key int, value Value) bool {
 	}
 }
 
-func (tb *LTable) setArrayIntV(key int, value Value) {
+func (tb *LTable) setArrayIntV(key int, value tvalue) {
 	index := key - 1
 	alen := len(tb.array)
 	if index < alen {
@@ -636,7 +636,7 @@ func (tb *LTable) setArrayIntV(key int, value Value) {
 		if key > initCap {
 			initCap = key
 		}
-		tb.array = make([]Value, 0, initCap)
+		tb.array = make([]tvalue, 0, initCap)
 	}
 	if tb.anyCount > 0 {
 		for i := alen; i < index; i++ {
@@ -671,7 +671,7 @@ func (tb *LTable) setArrayIntV(key int, value Value) {
 	}
 }
 
-func (tb *LTable) rawGetV(key Value) Value {
+func (tb *LTable) rawGetV(key tvalue) tvalue {
 	if key.ptr == nil {
 		if key.bits < tagNil {
 			n := key.number()
@@ -689,7 +689,7 @@ func (tb *LTable) rawGetV(key Value) Value {
 	return tb.rawGetAnyV(key)
 }
 
-func (tb *LTable) rawSetV(key Value, value Value) {
+func (tb *LTable) rawSetV(key tvalue, value tvalue) {
 	if key.ptr == nil {
 		if key.bits < tagNil {
 			n := key.number()
@@ -714,7 +714,7 @@ func (tb *LTable) rawSetV(key Value, value Value) {
 	tb.rawSetAnyV(key, value)
 }
 
-func (tb *LTable) rawGetIntV(key int) Value {
+func (tb *LTable) rawGetIntV(key int) tvalue {
 	index := key - 1
 	if uint(index) < uint(len(tb.array)) {
 		return tb.array[index]
@@ -725,7 +725,7 @@ func (tb *LTable) rawGetIntV(key int) Value {
 	return valNil
 }
 
-func (tb *LTable) rawSetIntV(key int, value Value) {
+func (tb *LTable) rawSetIntV(key int, value tvalue) {
 	if index := key - 1; uint(index) < uint(len(tb.array)) {
 		tb.array[index] = value
 		return
@@ -737,7 +737,7 @@ func (tb *LTable) rawSetIntV(key int, value Value) {
 	tb.setArrayIntV(key, value)
 }
 
-func (tb *LTable) appendV(value Value) {
+func (tb *LTable) appendV(value tvalue) {
 	if value.isNil() {
 		return
 	}
@@ -746,7 +746,7 @@ func (tb *LTable) appendV(value Value) {
 		return
 	}
 	if tb.array == nil {
-		tb.array = make([]Value, 0, defaultArrayCap)
+		tb.array = make([]tvalue, 0, defaultArrayCap)
 	}
 	if len(tb.anyNodes) > 0 {
 		tb.anyNodes = nil
@@ -763,7 +763,7 @@ func (tb *LTable) appendV(value Value) {
 	}
 }
 
-func (tb *LTable) insertV(i int, value Value) {
+func (tb *LTable) insertV(i int, value tvalue) {
 	if tb.anyCount > 0 || len(tb.array)+1 >= MaxArrayIndex || (len(tb.array) > 0 && tb.array[len(tb.array)-1].isNil()) {
 		n := tb.Len()
 		if i > n {
@@ -781,7 +781,7 @@ func (tb *LTable) insertV(i int, value Value) {
 		return
 	}
 	if tb.array == nil {
-		tb.array = make([]Value, 0, defaultArrayCap)
+		tb.array = make([]tvalue, 0, defaultArrayCap)
 	}
 	if i > len(tb.array) {
 		tb.rawSetIntV(i, value)
@@ -805,7 +805,7 @@ func (tb *LTable) insertV(i int, value Value) {
 	}
 }
 
-func (tb *LTable) removeV(pos int) Value {
+func (tb *LTable) removeV(pos int) tvalue {
 	if tb.anyCount > 0 {
 		n := tb.Len()
 		if n == 0 || pos > n {
@@ -886,7 +886,7 @@ func (tb *LTable) removeV(pos int) Value {
 }
 
 //go:noinline
-func (tb *LTable) nextCursorV(key Value) (Value, Value, uint8, int, bool) {
+func (tb *LTable) nextCursorV(key tvalue) (tvalue, tvalue, uint8, int, bool) {
 	if key.isNil() {
 		for i := 0; i < len(tb.array); i++ {
 			if v := tb.array[i]; !v.isNil() {
@@ -1032,7 +1032,7 @@ func (tb *LTable) nextCursorV(key Value) (Value, Value, uint8, int, bool) {
 	return valNil, valNil, 0, 0, false
 }
 
-func (tb *LTable) nextV(key Value) (Value, Value) {
+func (tb *LTable) nextV(key tvalue) (tvalue, tvalue) {
 	rk, rv, _, _, _ := tb.nextCursorV(key)
 	return rk, rv
 }

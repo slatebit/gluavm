@@ -7,7 +7,7 @@ import (
 	"unsafe"
 )
 
-// Value is a Go-GC-safe 16-byte tagged representation for all Lua values.
+// tvalue is a Go-GC-safe 16-byte tagged representation for all Lua values.
 //
 // Layout invariants:
 //   - When ptr == nil: scalar value stored in bits.
@@ -25,7 +25,7 @@ import (
 //   - LTThread:   ptr = unsafe.Pointer(*LState)
 //   - LTChannel:  ptr = unsafe.Pointer(*channelBox)
 //   - tagExternalKind: ptr = unsafe.Pointer(*externalBox) for custom user LValue types.
-type Value struct {
+type tvalue struct {
 	ptr  unsafe.Pointer
 	bits uint64
 }
@@ -53,15 +53,15 @@ const (
 )
 
 var (
-	valNil   = Value{bits: tagNil}
-	valFalse = Value{bits: tagFalse}
-	valTrue  = Value{bits: tagTrue}
-	valZero  = Value{bits: 0}
+	valNil   = tvalue{bits: tagNil}
+	valFalse = tvalue{bits: tagFalse}
+	valTrue  = tvalue{bits: tagTrue}
+	valZero  = tvalue{bits: 0}
 
 	// Non-nil sentinel pointer for empty strings so all string Values have ptr != nil.
 	emptyStringSentinel byte
 
-	valTypeStrs = [9]Value{}
+	valTypeStrs = [9]tvalue{}
 )
 
 type channelBox struct {
@@ -80,72 +80,72 @@ func init() {
 
 // Fast constructors.
 
-func valNumber(n LNumber) Value {
-	return Value{bits: math.Float64bits(float64(n))}
+func valNumber(n LNumber) tvalue {
+	return tvalue{bits: math.Float64bits(float64(n))}
 }
 
-func valNumberSafe(n LNumber) Value {
+func valNumberSafe(n LNumber) tvalue {
 	if n != n {
-		return Value{bits: canonicalNaNBits}
+		return tvalue{bits: canonicalNaNBits}
 	}
-	return Value{bits: math.Float64bits(float64(n))}
+	return tvalue{bits: math.Float64bits(float64(n))}
 }
 
-func valBool(b bool) Value {
+func valBool(b bool) tvalue {
 	if b {
 		return valTrue
 	}
 	return valFalse
 }
 
-func valString(s string) Value {
+func valString(s string) tvalue {
 	n := len(s)
 	if n == 0 {
-		return Value{ptr: unsafe.Pointer(&emptyStringSentinel), bits: tagString}
+		return tvalue{ptr: unsafe.Pointer(&emptyStringSentinel), bits: tagString}
 	}
-	return Value{
+	return tvalue{
 		ptr:  unsafe.Pointer(unsafe.StringData(s)),
 		bits: tagString | uint64(n),
 	}
 }
 
-func valTable(tb *LTable) Value {
-	return Value{ptr: unsafe.Pointer(tb), bits: tagTable}
+func valTable(tb *LTable) tvalue {
+	return tvalue{ptr: unsafe.Pointer(tb), bits: tagTable}
 }
 
-func valFunction(fn *LFunction) Value {
-	return Value{ptr: unsafe.Pointer(fn), bits: tagFunction}
+func valFunction(fn *LFunction) tvalue {
+	return tvalue{ptr: unsafe.Pointer(fn), bits: tagFunction}
 }
 
-func valUserData(ud *LUserData) Value {
-	return Value{ptr: unsafe.Pointer(ud), bits: tagUserData}
+func valUserData(ud *LUserData) tvalue {
+	return tvalue{ptr: unsafe.Pointer(ud), bits: tagUserData}
 }
 
-func valThread(ls *LState) Value {
-	return Value{ptr: unsafe.Pointer(ls), bits: tagThread}
+func valThread(ls *LState) tvalue {
+	return tvalue{ptr: unsafe.Pointer(ls), bits: tagThread}
 }
 
-func valChannel(ch LChannel) Value {
-	return Value{ptr: unsafe.Pointer(&channelBox{ch: ch}), bits: tagChannel}
+func valChannel(ch LChannel) tvalue {
+	return tvalue{ptr: unsafe.Pointer(&channelBox{ch: ch}), bits: tagChannel}
 }
 
 // Zero-write-barrier slot setters when destination previously held a non-pointer.
 
-func setSlotNumber(slot *Value, n LNumber) {
+func setSlotNumber(slot *tvalue, n LNumber) {
 	if slot.ptr != nil {
 		slot.ptr = nil
 	}
 	slot.bits = math.Float64bits(float64(n))
 }
 
-func setSlotNil(slot *Value) {
+func setSlotNil(slot *tvalue) {
 	if slot.ptr != nil {
 		slot.ptr = nil
 	}
 	slot.bits = tagNil
 }
 
-func setSlotBool(slot *Value, b bool) {
+func setSlotBool(slot *tvalue, b bool) {
 	if slot.ptr != nil {
 		slot.ptr = nil
 	}
@@ -158,79 +158,79 @@ func setSlotBool(slot *Value, b bool) {
 
 // Fast type predicates and extractors.
 
-func (v Value) isNil() bool {
+func (v tvalue) isNil() bool {
 	return v.ptr == nil && v.bits == tagNil
 }
 
-func (v Value) isFalse() bool {
+func (v tvalue) isFalse() bool {
 	return v.ptr == nil && (v.bits|1) == tagFalse
 }
 
-func (v Value) asBool() bool {
+func (v tvalue) asBool() bool {
 	return v.ptr != nil || (v.bits|1) != tagFalse
 }
 
-func (v Value) isNumber() bool {
+func (v tvalue) isNumber() bool {
 	return v.ptr == nil && v.bits < tagNil
 }
 
-func (v Value) number() LNumber {
+func (v tvalue) number() LNumber {
 	return LNumber(math.Float64frombits(v.bits))
 }
 
-func (v Value) isString() bool {
+func (v tvalue) isString() bool {
 	return v.ptr != nil && (v.bits&tagPtrMask) == tagString
 }
 
-func (v Value) str() string {
+func (v tvalue) str() string {
 	return unsafe.String((*byte)(v.ptr), int(v.bits&strLenMask))
 }
 
-func (v Value) isTable() bool {
+func (v tvalue) isTable() bool {
 	return v.ptr != nil && v.bits == tagTable
 }
 
-func (v Value) table() *LTable {
+func (v tvalue) table() *LTable {
 	return (*LTable)(v.ptr)
 }
 
-func (v Value) isFunction() bool {
+func (v tvalue) isFunction() bool {
 	return v.ptr != nil && v.bits == tagFunction
 }
 
-func (v Value) function() *LFunction {
+func (v tvalue) function() *LFunction {
 	return (*LFunction)(v.ptr)
 }
 
-func (v Value) isUserData() bool {
+func (v tvalue) isUserData() bool {
 	return v.ptr != nil && v.bits == tagUserData
 }
 
-func (v Value) userData() *LUserData {
+func (v tvalue) userData() *LUserData {
 	return (*LUserData)(v.ptr)
 }
 
-func (v Value) isThread() bool {
+func (v tvalue) isThread() bool {
 	return v.ptr != nil && v.bits == tagThread
 }
 
-func (v Value) thread() *LState {
+func (v tvalue) thread() *LState {
 	return (*LState)(v.ptr)
 }
 
-func (v Value) isChannel() bool {
+func (v tvalue) isChannel() bool {
 	return v.ptr != nil && v.bits == tagChannel
 }
 
-func (v Value) channel() LChannel {
+func (v tvalue) channel() LChannel {
 	return (*channelBox)(v.ptr).ch
 }
 
-func (v Value) isExternal() bool {
+func (v tvalue) isExternal() bool {
 	return v.ptr != nil && v.bits == tagExternal
 }
 
-func (v Value) Type() LValueType {
+func (v tvalue) Type() LValueType {
 	if v.ptr != nil {
 		k := v.bits >> tagShift
 		if k <= uint64(LTChannel) {
@@ -250,7 +250,7 @@ func (v Value) Type() LValueType {
 	return LTNil
 }
 
-func (v Value) String() string {
+func (v tvalue) String() string {
 	if v.ptr != nil {
 		switch v.bits >> tagShift {
 		case uint64(LTString):
@@ -284,11 +284,11 @@ func (v Value) String() string {
 	return "nil"
 }
 
-func valCanConvToString(v Value) bool {
+func valCanConvToString(v tvalue) bool {
 	return (v.ptr == nil && v.bits < tagNil) || (v.ptr != nil && (v.bits&tagPtrMask) == tagString)
 }
 
-func valAsString(v Value) string {
+func valAsString(v tvalue) string {
 	if v.ptr != nil {
 		if (v.bits & tagPtrMask) == tagString {
 			return v.str()
@@ -301,7 +301,7 @@ func valAsString(v Value) string {
 	return ""
 }
 
-func valAsNumber(v Value) LNumber {
+func valAsNumber(v tvalue) LNumber {
 	if v.ptr == nil && v.bits < tagNil {
 		return v.number()
 	}
@@ -313,7 +313,7 @@ func valAsNumber(v Value) LNumber {
 	return 0
 }
 
-func valRawEqual(a, b Value) bool {
+func valRawEqual(a, b tvalue) bool {
 	if a.ptr == nil {
 		if b.ptr != nil {
 			return false
@@ -348,7 +348,7 @@ func valRawEqual(a, b Value) bool {
 	}
 }
 
-func hashValue(v Value) uint32 {
+func hashValue(v tvalue) uint32 {
 	if v.ptr == nil {
 		if v.bits < tagNil {
 			bits := v.bits
@@ -469,9 +469,9 @@ func hashExternalValue(lv LValue) uint32 {
 	return h
 }
 
-// Boundary conversions between Go LValue interface and internal 16B Value.
+// Boundary conversions between Go LValue interface and internal 16B tvalue.
 
-func valFromLValue(lv LValue) Value {
+func valFromLValue(lv LValue) tvalue {
 	if lv == nil || lv == LNil {
 		return valNil
 	}
@@ -509,19 +509,19 @@ func valFromLValue(lv LValue) Value {
 		return valChannel(v)
 	case *LNilType:
 		return valNil
-	case Value:
+	case tvalue:
 		return v
-	case *Value:
+	case *tvalue:
 		if v == nil {
 			return valNil
 		}
 		return *v
 	default:
-		return Value{ptr: unsafe.Pointer(&externalBox{v: lv}), bits: tagExternal}
+		return tvalue{ptr: unsafe.Pointer(&externalBox{v: lv}), bits: tagExternal}
 	}
 }
 
-func valToLValue(v Value) LValue {
+func valToLValue(v tvalue) LValue {
 	if v.ptr == nil {
 		if v.bits < tagNil {
 			n := v.number()

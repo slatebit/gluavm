@@ -288,7 +288,7 @@ type registryHandler interface {
 	registryOverflow()
 }
 type registry struct {
-	array   []Value
+	array   []tvalue
 	top     int
 	growBy  int
 	maxSize int
@@ -296,7 +296,7 @@ type registry struct {
 }
 
 func newRegistry(handler registryHandler, initialSize int, growBy int, maxSize int) *registry {
-	arr := make([]Value, initialSize)
+	arr := make([]tvalue, initialSize)
 	for i := range arr {
 		arr[i] = valNil
 	}
@@ -322,7 +322,7 @@ func (rg *registry) resize(requiredSize int) {
 }
 
 func (rg *registry) forceResize(newSize int) {
-	newSlice := make([]Value, newSize)
+	newSlice := make([]tvalue, newSize)
 	copy(newSlice, rg.array[:rg.top])
 	for i := rg.top; i < newSize; i++ {
 		newSlice[i] = valNil
@@ -348,7 +348,7 @@ func (rg *registry) Top() int {
 	return rg.top
 }
 
-func (rg *registry) PushV(v Value) {
+func (rg *registry) PushV(v tvalue) {
 	newSize := rg.top + 1
 	if newSize > cap(rg.array) {
 		rg.resize(newSize)
@@ -357,18 +357,18 @@ func (rg *registry) PushV(v Value) {
 	rg.top++
 }
 
-func (rg *registry) PopV() Value {
+func (rg *registry) PopV() tvalue {
 	rg.top--
 	v := rg.array[rg.top]
 	setSlotNil(&rg.array[rg.top])
 	return v
 }
 
-func (rg *registry) GetV(reg int) Value {
+func (rg *registry) GetV(reg int) tvalue {
 	return rg.array[reg]
 }
 
-func (rg *registry) SetV(regi int, vali Value) {
+func (rg *registry) SetV(regi int, vali tvalue) {
 	newSize := regi + 1
 	if newSize > cap(rg.array) {
 		rg.resize(newSize)
@@ -390,7 +390,7 @@ func (rg *registry) SetNumberV(regi int, vali LNumber) {
 	}
 }
 
-func (rg *registry) InsertV(value Value, reg int) {
+func (rg *registry) InsertV(value tvalue, reg int) {
 	top := rg.top
 	if reg >= top {
 		rg.SetV(reg, value)
@@ -842,7 +842,7 @@ func (ls *LState) findUpvalue(idx int) *Upvalue {
 	return uv
 }
 
-func (ls *LState) metatableV(v Value, rawget bool) LValue {
+func (ls *LState) metatableV(v tvalue, rawget bool) LValue {
 	var metatable LValue = LNil
 	if v.isTable() {
 		metatable = v.table().Metatable
@@ -896,7 +896,7 @@ func (ls *LState) metaOp1(lvalue LValue, event string) LValue {
 	return LNil
 }
 
-func (ls *LState) metaOp1FastV(v Value, flag uint8, event string, hash uint32) Value {
+func (ls *LState) metaOp1FastV(v tvalue, flag uint8, event string, hash uint32) tvalue {
 	if mt := ls.metatableV(v, true); mt != LNil {
 		if tb, ok := mt.(*LTable); ok {
 			if flag != 0 {
@@ -908,10 +908,10 @@ func (ls *LState) metaOp1FastV(v Value, flag uint8, event string, hash uint32) V
 	return valNil
 }
 
-func (ls *LState) metaOp2FastV(v1, v2 Value, flag uint8, event string, hash uint32) Value {
+func (ls *LState) metaOp2FastV(v1, v2 tvalue, flag uint8, event string, hash uint32) tvalue {
 	if mt := ls.metatableV(v1, true); mt != LNil {
 		if tb, ok := mt.(*LTable); ok {
-			var ret Value
+			var ret tvalue
 			if flag != 0 {
 				ret = tb.fastMetaV(flag, event, hash)
 			} else {
@@ -933,7 +933,7 @@ func (ls *LState) metaOp2FastV(v1, v2 Value, flag uint8, event string, hash uint
 	return valNil
 }
 
-func (ls *LState) metaCallV(v Value) (*LFunction, bool) {
+func (ls *LState) metaCallV(v tvalue) (*LFunction, bool) {
 	if v.isFunction() {
 		return v.function(), false
 	}
@@ -1030,7 +1030,7 @@ func (ls *LState) initCallFrame(cf *callFrame) {
 	ls.reg.top = cf.LocalBase + nregs
 }
 
-func (ls *LState) pushCallFrameV(cf callFrame, fn Value, meta bool) {
+func (ls *LState) pushCallFrameV(cf callFrame, fn tvalue, meta bool) {
 	if meta {
 		cf.NArgs++
 		ls.reg.InsertV(fn, cf.LocalBase)
@@ -1118,7 +1118,7 @@ func (ls *LState) callR(nargs, nret, rbase int) {
 	}
 }
 
-func (ls *LState) getFieldV(obj Value, key Value) Value {
+func (ls *LState) getFieldV(obj tvalue, key tvalue) tvalue {
 	curobj := obj
 	for i := 0; i < MaxTableGetLoop; i++ {
 		istable := curobj.isTable()
@@ -1149,7 +1149,7 @@ func (ls *LState) getFieldV(obj Value, key Value) Value {
 	return valNil
 }
 
-func (ls *LState) getFieldStringHashV(obj Value, key string, hash uint32) Value {
+func (ls *LState) getFieldStringHashV(obj tvalue, key string, hash uint32) tvalue {
 	curobj := obj
 	for i := 0; i < MaxTableGetLoop; i++ {
 		istable := curobj.isTable()
@@ -1180,7 +1180,7 @@ func (ls *LState) getFieldStringHashV(obj Value, key string, hash uint32) Value 
 	return valNil
 }
 
-func (ls *LState) setFieldV(obj Value, key Value, value Value) {
+func (ls *LState) setFieldV(obj tvalue, key tvalue, value tvalue) {
 	curobj := obj
 	for i := 0; i < MaxTableGetLoop; i++ {
 		istable := curobj.isTable()
@@ -1222,7 +1222,7 @@ func (ls *LState) setFieldV(obj Value, key Value, value Value) {
 	ls.RaiseError("too many recursions in settable")
 }
 
-func (ls *LState) setFieldStringHashV(obj Value, key string, hash uint32, value Value) {
+func (ls *LState) setFieldStringHashV(obj tvalue, key string, hash uint32, value tvalue) {
 	curobj := obj
 	for i := 0; i < MaxTableGetLoop; i++ {
 		istable := curobj.isTable()
@@ -1382,7 +1382,7 @@ func (ls *LState) Replace(idx int, value LValue) {
 	}
 }
 
-func (ls *LState) getV(idx int) Value {
+func (ls *LState) getV(idx int) tvalue {
 	base := ls.currentLocalBase()
 	if idx > 0 {
 		reg := base + idx - 1
@@ -1413,7 +1413,7 @@ func (ls *LState) getV(idx int) Value {
 		fn := ls.currentFrame.Fn
 		index := GlobalsIndex - idx - 1
 		if index < len(fn.Upvalues) {
-			return fn.Upvalues[index].ValueV()
+			return fn.Upvalues[index].valueV()
 		}
 		return valNil
 	}

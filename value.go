@@ -148,14 +148,14 @@ const (
 
 type strNode struct {
 	key   string
-	val   Value
+	val   tvalue
 	hash  uint32
 	state uint8
 }
 
 type anyNode struct {
-	key   Value
-	val   Value
+	key   tvalue
+	val   tvalue
 	hash  uint32
 	state uint8
 }
@@ -163,7 +163,7 @@ type anyNode struct {
 type LTable struct {
 	Metatable LValue
 
-	array       []Value
+	array       []tvalue
 	strNodes    []strNode
 	anyNodes    []anyNode
 	strMask     uint32

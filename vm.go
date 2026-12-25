@@ -171,7 +171,7 @@ func mainLoop(L *LState, baseSp int) {
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
 			obj := regArr[lbase+B]
-			var key Value
+			var key tvalue
 			if (C & opBitRk) != 0 {
 				key = proto.kvals[C & ^opBitRk]
 			} else {
@@ -316,7 +316,7 @@ func mainLoop(L *LState, baseSp int) {
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
 			obj := regArr[lbase+A]
-			var key, val Value
+			var key, val tvalue
 			if (B & opBitRk) != 0 {
 				key = proto.kvals[B & ^opBitRk]
 			} else {
@@ -366,7 +366,7 @@ func mainLoop(L *LState, baseSp int) {
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
 			obj := regArr[lbase+A]
-			var val Value
+			var val tvalue
 			if (C & opBitRk) != 0 {
 				val = proto.kvals[C & ^opBitRk]
 			} else {
@@ -572,7 +572,7 @@ func mainLoop(L *LState, baseSp int) {
 			keyVal := regArr[lbase+C]
 			regArr[lbase+A+1] = selfobj
 			cf.Pc = pc
-			var v Value
+			var v tvalue
 			if keyVal.isString() {
 				key := keyVal.str()
 				h := hashString(key)
@@ -588,7 +588,7 @@ func mainLoop(L *LState, baseSp int) {
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
-			var lhs, rhs Value
+			var lhs, rhs tvalue
 			if (B & opBitRk) != 0 {
 				lhs = proto.kvals[B & ^opBitRk]
 			} else {
@@ -613,7 +613,7 @@ func mainLoop(L *LState, baseSp int) {
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
-			var lhs, rhs Value
+			var lhs, rhs tvalue
 			if (B & opBitRk) != 0 {
 				lhs = proto.kvals[B & ^opBitRk]
 			} else {
@@ -638,7 +638,7 @@ func mainLoop(L *LState, baseSp int) {
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
-			var lhs, rhs Value
+			var lhs, rhs tvalue
 			if (B & opBitRk) != 0 {
 				lhs = proto.kvals[B & ^opBitRk]
 			} else {
@@ -663,7 +663,7 @@ func mainLoop(L *LState, baseSp int) {
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
-			var lhs, rhs Value
+			var lhs, rhs tvalue
 			if (B & opBitRk) != 0 {
 				lhs = proto.kvals[B & ^opBitRk]
 			} else {
@@ -688,7 +688,7 @@ func mainLoop(L *LState, baseSp int) {
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
-			var lhs, rhs Value
+			var lhs, rhs tvalue
 			if (B & opBitRk) != 0 {
 				lhs = proto.kvals[B & ^opBitRk]
 			} else {
@@ -713,7 +713,7 @@ func mainLoop(L *LState, baseSp int) {
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
-			var lhs, rhs Value
+			var lhs, rhs tvalue
 			if (B & opBitRk) != 0 {
 				lhs = proto.kvals[B & ^opBitRk]
 			} else {
@@ -737,7 +737,7 @@ func mainLoop(L *LState, baseSp int) {
 		case OP_UNM:
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
-			var unaryv Value
+			var unaryv tvalue
 			if (B & opBitRk) != 0 {
 				unaryv = proto.kvals[B & ^opBitRk]
 			} else {
@@ -761,7 +761,7 @@ func mainLoop(L *LState, baseSp int) {
 		case OP_LEN:
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
-			var lv Value
+			var lv tvalue
 			if (B & opBitRk) != 0 {
 				lv = proto.kvals[B & ^opBitRk]
 			} else {
@@ -817,7 +817,7 @@ func mainLoop(L *LState, baseSp int) {
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
-			var lhs, rhs Value
+			var lhs, rhs tvalue
 			if (B & opBitRk) != 0 {
 				lhs = proto.kvals[B & ^opBitRk]
 			} else {
@@ -875,7 +875,7 @@ func mainLoop(L *LState, baseSp int) {
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
-			var lhs, rhs Value
+			var lhs, rhs tvalue
 			if (B & opBitRk) != 0 {
 				lhs = proto.kvals[B & ^opBitRk]
 			} else {
@@ -929,7 +929,7 @@ func mainLoop(L *LState, baseSp int) {
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
-			var lhs, rhs Value
+			var lhs, rhs tvalue
 			if (B & opBitRk) != 0 {
 				lhs = proto.kvals[B & ^opBitRk]
 			} else {
@@ -1932,7 +1932,7 @@ func mainLoop(L *LState, baseSp int) {
 			B := int(inst & 0x1ff) // 1..255
 			C := int(inst>>9) & 0x1ff
 			obj := regArr[lbase+A]
-			var val Value
+			var val tvalue
 			if (C & opBitRk) != 0 {
 				val = proto.kvals[C & ^opBitRk]
 			} else {
@@ -1959,7 +1959,7 @@ func mainLoop(L *LState, baseSp int) {
 }
 
 //go:noinline
-func opUnmSlowV(L *LState, unaryv Value) Value {
+func opUnmSlowV(L *LState, unaryv tvalue) tvalue {
 	op := L.metaOp1FastV(unaryv, 0, "__unm", mmHashUnm)
 	if op.isFunction() {
 		L.reg.PushV(op)
@@ -1977,7 +1977,7 @@ func opUnmSlowV(L *LState, unaryv Value) Value {
 }
 
 //go:noinline
-func opLenSlowV(L *LState, lv Value) Value {
+func opLenSlowV(L *LState, lv tvalue) tvalue {
 	op := L.metaOp1FastV(lv, mmLen, "__len", mmHashLen)
 	if op.isFunction() {
 		L.reg.PushV(op)
@@ -1993,7 +1993,7 @@ func opLenSlowV(L *LState, lv Value) Value {
 }
 
 //go:noinline
-func opLeSlowV(L *LState, lhs, rhs Value) bool {
+func opLeSlowV(L *LState, lhs, rhs tvalue) bool {
 	if lhs.Type() != rhs.Type() {
 		L.RaiseError("attempt to compare %v with %v", lhs.Type().String(), rhs.Type().String())
 	}
@@ -2008,7 +2008,7 @@ func opLeSlowV(L *LState, lhs, rhs Value) bool {
 }
 
 //go:noinline
-func opCallMetaV(L *LState, lv Value, RA, nargs, nret int) bool {
+func opCallMetaV(L *LState, lv tvalue, RA, nargs, nret int) bool {
 	if L.ctx != nil && L.ctx.Err() != nil {
 		L.RaiseError(L.ctx.Err().Error())
 		return true
@@ -2042,7 +2042,7 @@ func opCallMetaV(L *LState, lv Value, RA, nargs, nret int) bool {
 }
 
 //go:noinline
-func opTailCallSlowV(L *LState, cf *callFrame, lv Value, RA, nargs, baseSp int) bool {
+func opTailCallSlowV(L *LState, cf *callFrame, lv tvalue, RA, nargs, baseSp int) bool {
 	if L.ctx != nil && L.ctx.Err() != nil {
 		L.RaiseError(L.ctx.Err().Error())
 		return true
@@ -2376,7 +2376,7 @@ func numberArith(L *LState, opcode int, lhs, rhs LNumber) LNumber {
 }
 
 //go:noinline
-func objectArithV(L *LState, opcode int, lhs, rhs Value) Value {
+func objectArithV(L *LState, opcode int, lhs, rhs tvalue) tvalue {
 	var event string
 	var flag uint8
 	var h uint32
@@ -2422,7 +2422,7 @@ func objectArithV(L *LState, opcode int, lhs, rhs Value) Value {
 }
 
 //go:noinline
-func stringConcatV(L *LState, total, last int) Value {
+func stringConcatV(L *LState, total, last int) tvalue {
 	rhs := L.reg.array[last]
 	total--
 	if total == 1 {
@@ -2465,7 +2465,7 @@ func stringConcatV(L *LState, total, last int) Value {
 	return rhs
 }
 
-func lessThanV(L *LState, lhs, rhs Value) bool {
+func lessThanV(L *LState, lhs, rhs tvalue) bool {
 	if lhs.isNumber() {
 		if rhs.isNumber() {
 			return lhs.number() < rhs.number()
@@ -2482,7 +2482,7 @@ func lessThanV(L *LState, lhs, rhs Value) bool {
 	return objectRationalWithErrorV(L, lhs, rhs, "__lt")
 }
 
-func equalsV(L *LState, lhs, rhs Value, raw bool) bool {
+func equalsV(L *LState, lhs, rhs tvalue, raw bool) bool {
 	if lhs.isExternal() || rhs.isExternal() {
 		if lhs.isExternal() && rhs.isExternal() {
 			if (*externalBox)(lhs.ptr).v == (*externalBox)(rhs.ptr).v {
@@ -2521,7 +2521,7 @@ func equalsV(L *LState, lhs, rhs Value, raw bool) bool {
 	}
 }
 
-func objectRationalWithErrorV(L *LState, lhs, rhs Value, event string) bool {
+func objectRationalWithErrorV(L *LState, lhs, rhs tvalue, event string) bool {
 	switch objectRationalV(L, lhs, rhs, event) {
 	case 1:
 		return true
@@ -2532,7 +2532,7 @@ func objectRationalWithErrorV(L *LState, lhs, rhs Value, event string) bool {
 	return false
 }
 
-func objectRationalV(L *LState, lhs, rhs Value, event string) int {
+func objectRationalV(L *LState, lhs, rhs tvalue, event string) int {
 	var flag uint8
 	var h uint32
 	switch event {
