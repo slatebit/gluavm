@@ -2,6 +2,7 @@ package lua
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 	"sync"
@@ -158,7 +159,7 @@ func TestTableSortAndConcatSparse(t *testing.T) {
 	{
 		L := NewState()
 		defer L.Close()
-		// table.sort with trailing nil, optional nil comparator, and sparse anyNodes entries.
+		// table.sort with trailing nil, optional nil comparator, and sparse hash entries.
 		if err := L.DoString(`
 		-- Trailing nil must not crash table.sort; only 1..#t is sorted.
 		local t1 = {3, 1, 2}
@@ -180,7 +181,7 @@ func TestTableSortAndConcatSparse(t *testing.T) {
 		local ok = pcall(table.sort, {}, 123)
 		assert(not ok, "expected type error for non-function comparator")
 
-		-- Sparse table where #t spans into anyNodes (index 33 > default array growth limit 32).
+		-- Sparse table where #t spans into hash nodes (index 33 > default array growth limit 32).
 		local ts = {}
 		ts[33] = 1
 		for i = 1, 32 do
@@ -333,7 +334,7 @@ func TestTableIterationUnderMutation(t *testing.T) {
 		L.Close()
 	}
 
-	// Manual next(t, k) after table.remove(t, k) shrinks array must continue into strNodes/anyNodes.
+	// Manual next(t, k) after table.remove(t, k) shrinks array must continue into hash nodes.
 	{
 		L := NewState()
 		if err := L.DoString(`
@@ -358,8 +359,8 @@ func TestTableIterationUnderMutation(t *testing.T) {
 		L.Close()
 	}
 
-	// Deleting the last sparse integer key in anyNodes during manual next()
-	// must terminate cleanly and not loop back into strNodes.
+	// Deleting the last sparse integer key in hash nodes during manual next()
+	// must terminate cleanly and not loop back into earlier hash entries.
 	{
 		L := NewState()
 		if err := L.DoString(`
@@ -385,12 +386,12 @@ func TestTableIterationUnderMutation(t *testing.T) {
 		L.Close()
 	}
 
-	// Stale dead scalar tombstones in anyNodes must not interfere with
+	// Stale dead scalar tombstones in hash nodes must not interfere with
 	// next(t, k) after key k is later populated in tb.array and removed via table.remove.
 	{
 		L := NewState()
 		if err := L.DoString(`
-			-- Case A: anyCount == 0 with stale tombstone for 40
+			-- Case A: intHashCount == 0 (string key only) with stale tombstone for 40
 			local t1 = {a = 1}
 			t1[40] = 1
 			t1[40] = nil
@@ -401,7 +402,7 @@ func TestTableIterationUnderMutation(t *testing.T) {
 			local nk1, nv1 = next(t1, k1)
 			assert(nk1 == "a" and nv1 == 1, "case A got " .. tostring(nk1) .. "," .. tostring(nv1))
 
-			-- Case B: anyCount > 0 (unrelated bool key) with stale tombstone for 40
+			-- Case B: intHashCount == 0 (unrelated bool key) with stale tombstone for 40
 			local t2 = {a = 1, [true] = 9}
 			t2[40] = 1
 			t2[40] = nil
@@ -418,9 +419,8 @@ func TestTableIterationUnderMutation(t *testing.T) {
 		L.Close()
 	}
 
-	// Deleting a sparse integer key then a pointer key in anyNodes
-	// during manual next() must preserve the integer tombstone so next(t, 40) terminates
-	// cleanly instead of looping back into strNodes (while still scrubbing pointer keys for GC).
+	// Deleting a sparse integer key then a pointer key in hash nodes
+	// during manual next() must preserve traversal termination without looping back.
 	{
 		L := NewState()
 		if err := L.DoString(`
@@ -486,7 +486,7 @@ func TestTableIterationUnderMutation(t *testing.T) {
 
 	// pairs() stores real Lua keys in (for control) at all times;
 	// replacing (for state), rehashing, tombstone reuse, shadowing loop var k, and deleting
-	// the last string key with live anyNodes must all remain 100% consistent.
+	// the last string key with other live hash entries must all remain 100% consistent.
 	{
 		L := NewState()
 		if err := L.DoString(`
@@ -521,7 +521,7 @@ func TestTableIterationUnderMutation(t *testing.T) {
 				break
 			end
 
-			-- (b) rehashStr + tombstone reuse + swap (for generator)
+			-- (b) hash rehash + tombstone reuse + swap (for generator)
 			local t2 = {a = 1, b = 2, c = 3}
 			local passedToCustom
 			local function customIter(_, ctrl) passedToCustom = ctrl end
@@ -533,7 +533,7 @@ func TestTableIterationUnderMutation(t *testing.T) {
 				for i = 1, 20 do
 					local n, cv = debug.getlocal(1, i)
 					if n == "(for control)" then
-						assert(cv == expectedOrig, "rehashStr mutated (for control): want " .. tostring(expectedOrig) .. " got " .. tostring(cv))
+						assert(cv == expectedOrig, "rehash mutated (for control): want " .. tostring(expectedOrig) .. " got " .. tostring(cv))
 					elseif n == "(for generator)" then
 						debug.setlocal(1, i, customIter)
 					end
@@ -541,14 +541,14 @@ func TestTableIterationUnderMutation(t *testing.T) {
 			end
 			assert(passedToCustom == expectedOrig, "customIter got " .. tostring(passedToCustom) .. " want " .. tostring(expectedOrig))
 
-			-- (c) Deleting last string key while anyNodes still has entries must continue into anyNodes.
+			-- (c) Deleting last string key while non-string hash entries remain must visit them.
 			local t3 = {a = 1, [true] = 99}
 			local sawTrue = false
 			for k, v in pairs(t3) do
 				if k == "a" then t3.a = nil end
 				if k == true and v == 99 then sawTrue = true end
 			end
-			assert(sawTrue, "failed to visit anyNodes after deleting last string key")
+			assert(sawTrue, "failed to visit non-string hash key after deleting last string key")
 		`); err != nil {
 			L.Close()
 			t.Fatal(err)
@@ -556,22 +556,26 @@ func TestTableIterationUnderMutation(t *testing.T) {
 		L.Close()
 	}
 
-	// nextV must not treat never-existed integer keys 1..cap(array) as deleted array keys.
+	// nextV must not treat never-existed integer keys 1..cap(array) as deleted array keys,
+	// and inserting a new hash key must clear residual removedHigh state.
 	{
 		L := NewState()
-		tb := L.NewTable()
-		tb.RawSetString("a", LNumber(1))
-		if nk, nv := tb.Next(LNumber(1)); nk != LNil || nv != LNil {
-			L.Close()
-			t.Fatalf("expected (nil, nil) for fresh NewTable.Next(1), got (%v, %v)", nk, nv)
+		for _, tb := range []*LTable{L.NewTable(), L.CreateTable(32, 0)} {
+			tb.RawSetString("a", LNumber(1))
+			if nk, nv := tb.Next(LNumber(1)); nk != LNil || nv != LNil {
+				L.Close()
+				t.Fatalf("expected (nil, nil) for fresh table.Next(1), got (%v, %v)", nk, nv)
+			}
 		}
 		if err := L.DoString(`
 			local t = {}
 			for i = 1, 100 do t[i] = i end
 			for i = 100, 3, -1 do table.remove(t) end
 			t.a = 99
-			local nk, nv = next(t, 50)
-			assert(nk == nil and nv == nil, "expected nil for next(shrunk, 50), got " .. tostring(nk))
+			local nk1, nv1 = next(t, 50)
+			assert(nk1 == nil and nv1 == nil, "expected nil for next(shrunk, 50), got " .. tostring(nk1))
+			local nk2, nv2 = next(t, 101)
+			assert(nk2 == nil and nv2 == nil, "expected nil for never-existed next(t, 101), got " .. tostring(nk2))
 		`); err != nil {
 			L.Close()
 			t.Fatal(err)
@@ -579,7 +583,7 @@ func TestTableIterationUnderMutation(t *testing.T) {
 		L.Close()
 	}
 
-	// strNodes released when strCount reaches 0 (no large string key GC retention).
+	// Hash nodes released when hashCount reaches 0 (no large string key GC retention).
 	{
 		L := NewState()
 		tb := L.NewTable()
@@ -589,15 +593,15 @@ func TestTableIterationUnderMutation(t *testing.T) {
 		for i := 0; i < 64; i++ {
 			tb.RawSetString(fmt.Sprintf("key_%d_%s", i, strings.Repeat("x", 1024)), LNil)
 		}
-		if tb.strCount != 0 || tb.strNodes != nil {
+		if tb.hashCount != 0 || tb.nodes != nil {
 			L.Close()
-			t.Fatalf("expected strNodes == nil when strCount == 0, got strCount=%d len=%d", tb.strCount, len(tb.strNodes))
+			t.Fatalf("expected nodes == nil when hashCount == 0, got hashCount=%d len=%d", tb.hashCount, len(tb.nodes))
 		}
 		L.Close()
 	}
 
-	// Consecutive table.remove during pairs must not drop strNodes/anyNodes,
-	// 2^32+k must not truncate to match removedHigh, and strCleared must not falsely match unrelated keys.
+	// Consecutive table.remove during pairs must not drop hash keys,
+	// 2^32+k must not truncate to match array indices, and never-existed keys must return nil.
 	{
 		L := NewState()
 		if err := L.DoString(`
@@ -614,7 +618,7 @@ func TestTableIterationUnderMutation(t *testing.T) {
 			end
 			assert(table.concat(seen, ",") == "1,2,3,4,5,a", "got " .. table.concat(seen, ","))
 
-			-- Consecutive tail removes with sparse anyNodes
+			-- Consecutive tail removes with sparse hash key
 			local t2 = {1, 2, 3, 4, 5}
 			t2[100] = "x"
 			local seen2 = {}
@@ -624,7 +628,7 @@ func TestTableIterationUnderMutation(t *testing.T) {
 			end
 			assert(table.concat(seen2, ",") == "1,2,3,4,5,100", "got " .. table.concat(seen2, ","))
 
-			-- 64-bit truncation check (2^32 + 3 must not match removedHigh=3)
+			-- 64-bit truncation check (2^32 + 3 must not match array index 3)
 			local t3 = {1, 2, 3, a = 1}
 			table.remove(t3)
 			local nk3, nv3 = next(t3, 4294967296 + 3)
@@ -637,13 +641,20 @@ func TestTableIterationUnderMutation(t *testing.T) {
 			local nk4, nv4 = next(t4, 5)
 			assert(nk4 == nil and nv4 == nil, "residual removedHigh matched: " .. tostring(nk4))
 
-			-- Single deleted string key fingerprint: never_existed returns nil, real deleted key continues to anyNodes
+			-- Deleting a hash key while another hash key survives: never_existed returns nil,
+			-- and deleting the current key during pairs visits all surviving keys without loss.
 			local t5 = {a = 1, [true] = 2}
 			t5.a = nil
 			local nk5a, nv5a = next(t5, "never_existed")
 			assert(nk5a == nil and nv5a == nil, "never_existed matched: " .. tostring(nk5a))
-			local nk5b, nv5b = next(t5, "a")
-			assert(nk5b == true and nv5b == 2, "deleted 'a' failed to reach [true]=2: " .. tostring(nk5b))
+
+			local t6 = {a = 1, [true] = 2}
+			local sawTrue = false
+			for k in pairs(t6) do
+				if k == "a" then t6.a = nil end
+				if k == true then sawTrue = true end
+			end
+			assert(sawTrue, "failed to visit surviving key true after deleting 'a'")
 		`); err != nil {
 			L.Close()
 			t.Fatal(err)
@@ -833,6 +844,60 @@ func TestTableMaxArrayIndexAndUnifiedStorage(t *testing.T) {
 		if seen9 != 1 {
 			L.Close()
 			t.Fatalf("expected key 9 once in ForEach, got %d", seen9)
+		}
+		L.Close()
+	}
+
+	// RawSetInt/RawGetInt with extreme int bounds (math.MaxInt / math.MinInt) must stay consistent with RawGet.
+	{
+		L := NewState()
+		tb := L.NewTable()
+		tb.RawSetInt(math.MaxInt, LString("max"))
+		if got := tb.RawGetInt(math.MaxInt); got != LString("max") {
+			L.Close()
+			t.Fatalf("RawGetInt(math.MaxInt) = %v, want %q", got, "max")
+		}
+		if got := tb.RawGet(LNumber(math.MaxInt)); got != LString("max") {
+			L.Close()
+			t.Fatalf("RawGet(LNumber(math.MaxInt)) = %v, want %q", got, "max")
+		}
+		tb.RawSetInt(math.MinInt, LString("min"))
+		if got := tb.RawGetInt(math.MinInt); got != LString("min") {
+			L.Close()
+			t.Fatalf("RawGetInt(math.MinInt) = %v, want %q", got, "min")
+		}
+		tb.RawSetInt(math.MaxInt, LNil)
+		tb.RawSetInt(math.MinInt, LNil)
+		if tb.hashCount != 0 || tb.intHashCount != 0 || tb.nodes != nil {
+			L.Close()
+			t.Fatalf("expected clean hash release after deleting extreme int keys, got hashCount=%d intHashCount=%d", tb.hashCount, tb.intHashCount)
+		}
+		L.Close()
+	}
+
+	// Popping dense arrays with Remove(-1) must shrink len(tb.array) back to 0 so
+	// subsequent Len(), Next(nil), and ForEach() stay O(1).
+	{
+		L := NewState()
+		tb := L.NewTable()
+		const n = 20000
+		for i := 1; i <= n; i++ {
+			tb.Append(LNumber(i))
+		}
+		for i := n; i >= 1; i-- {
+			got := tb.Remove(-1)
+			if got != LNumber(i) {
+				L.Close()
+				t.Fatalf("Remove(-1) at step %d = %v, want %d", i, got, i)
+			}
+		}
+		if len(tb.array) != 0 {
+			L.Close()
+			t.Fatalf("expected len(tb.array) == 0 after popping all elements, got %d", len(tb.array))
+		}
+		if nk, nv := tb.Next(LNil); nk != LNil || nv != LNil {
+			L.Close()
+			t.Fatalf("expected (nil, nil) from Next(nil) on emptied table, got (%v, %v)", nk, nv)
 		}
 		L.Close()
 	}

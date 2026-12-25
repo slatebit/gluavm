@@ -265,14 +265,14 @@ func runTableOp(tb *LTable, model *tableModel, universe []LValue, op byte, keyId
 		}
 		_ = got
 		_ = want
-	case 9: // Delete all string keys to exercise strCleared transitions
+	case 9: // Delete all string keys to exercise hash deletion transitions
 		for _, k := range universe {
 			if _, ok := k.(LString); ok {
 				tb.RawSet(k, LNil)
 				model.set(k, LNil)
 			}
 		}
-	case 10: // Delete all non-string hash keys to exercise anyNodes clear transitions
+	case 10: // Delete all non-string hash keys to exercise hash clear transitions
 		for _, k := range universe {
 			if _, isStr := k.(LString); !isStr {
 				if n, isNum := k.(LNumber); !isNum || !isInteger(n) || n < 1 || n > 42 {

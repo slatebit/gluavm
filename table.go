@@ -11,7 +11,7 @@ var globalTableICID uint64
 const defaultArrayCap = 32
 const defaultHashCap = 8
 
-// Negative metamethod cache bitmask flags (inspired by LuaJIT's GCtab.nomm).
+// Negative metamethod cache bitmask flags.
 const (
 	mmIndex uint8 = 1 << iota
 	mmNewIndex
@@ -57,14 +57,12 @@ func hashString(s string) uint32 {
 	return h
 }
 
-func strEqFast(a, b string) bool {
-	if len(a) != len(b) {
-		return false
+func isPosIntKey(k tvalue) bool {
+	if k.ptr == nil && k.bits < tagNil {
+		f := float64(k.number())
+		return f >= 1 && f <= float64(math.MaxInt) && math.Trunc(f) == f
 	}
-	if len(a) == 0 || unsafe.StringData(a) == unsafe.StringData(b) {
-		return true
-	}
-	return a == b
+	return false
 }
 
 func nextPow2ForLoad(n int) int {
@@ -152,39 +150,32 @@ func newLTableWithID(acap int, hcap int, id uint64) *LTable {
 		tb.array = make([]tvalue, 0, acap)
 	}
 	if hcap != 0 {
-		tb.initStrNodes(nextPow2ForLoad(hcap))
+		tb.initNodes(nextPow2ForLoad(hcap))
 	}
 	return tb
 }
 
-func (tb *LTable) initStrNodes(size int) {
-	tb.strNodes = make([]strNode, size)
-	tb.strMask = uint32(size - 1)
-	tb.strCount = 0
-	tb.strUsed = 0
-	tb.ver++
-}
-
-func (tb *LTable) initAnyNodes(size int) {
-	tb.anyNodes = make([]anyNode, size)
-	tb.anyMask = uint32(size - 1)
-	tb.anyCount = 0
-	tb.anyUsed = 0
+func (tb *LTable) initNodes(size int) {
+	tb.nodes = make([]hashNode, size)
+	tb.hashMask = uint32(size - 1)
+	tb.hashCount = 0
+	tb.hashUsed = 0
+	tb.intHashCount = 0
 	tb.ver++
 }
 
 //go:noinline
-func (tb *LTable) rehashStr() {
-	old := tb.strNodes
+func (tb *LTable) rehashNodes() {
+	old := tb.nodes
 	newCap := len(old) * 2
 	if newCap < 4 {
 		newCap = 4
-	} else if int(tb.strCount)*2 < len(old) {
+	} else if int(tb.hashCount)*2 < len(old) {
 		newCap = len(old)
 	}
-	tb.initStrNodes(newCap)
-	nodes := tb.strNodes
-	mask := tb.strMask
+	tb.initNodes(newCap)
+	nodes := tb.nodes
+	mask := tb.hashMask
 	for i := range old {
 		on := &old[i]
 		if on.state == nodeLive {
@@ -193,34 +184,11 @@ func (tb *LTable) rehashStr() {
 				idx = (idx + 1) & mask
 			}
 			nodes[idx] = *on
-			tb.strCount++
-			tb.strUsed++
-		}
-	}
-}
-
-//go:noinline
-func (tb *LTable) rehashAny() {
-	old := tb.anyNodes
-	newCap := len(old) * 2
-	if newCap < 4 {
-		newCap = 4
-	} else if int(tb.anyCount)*2 < len(old) {
-		newCap = len(old)
-	}
-	tb.initAnyNodes(newCap)
-	nodes := tb.anyNodes
-	mask := tb.anyMask
-	for i := range old {
-		on := &old[i]
-		if on.state == nodeLive {
-			idx := on.hash & mask
-			for nodes[idx].state != nodeEmpty {
-				idx = (idx + 1) & mask
+			tb.hashCount++
+			tb.hashUsed++
+			if isPosIntKey(on.key) {
+				tb.intHashCount++
 			}
-			nodes[idx] = *on
-			tb.anyCount++
-			tb.anyUsed++
 		}
 	}
 }
@@ -257,11 +225,13 @@ func (mt *LTable) fastMetaV(flag uint8, name string, hash uint32) tvalue {
 }
 
 func (tb *LTable) rawGetStringHashV(key string, h uint32) tvalue {
-	nodes := tb.strNodes
+	nodes := tb.nodes
 	if len(nodes) == 0 {
 		return valNil
 	}
-	mask := tb.strMask
+	keyBits := tagString | uint64(len(key))
+	keyPtr := unsafe.Pointer(unsafe.StringData(key))
+	mask := tb.hashMask
 	idx := h & mask
 	for {
 		n := &nodes[idx]
@@ -269,7 +239,8 @@ func (tb *LTable) rawGetStringHashV(key string, h uint32) tvalue {
 		if st == nodeEmpty {
 			return valNil
 		}
-		if n.hash == h && strEqFast(n.key, key) {
+		if n.hash == h && n.key.ptr != nil && n.key.bits == keyBits &&
+			(n.key.ptr == keyPtr || len(key) == 0 || unsafe.String((*byte)(n.key.ptr), len(key)) == key) {
 			if st == nodeLive {
 				return n.val
 			}
@@ -281,11 +252,13 @@ func (tb *LTable) rawGetStringHashV(key string, h uint32) tvalue {
 
 // rawGetStringHashIC looks up key and returns (val, slot, hit).
 func (tb *LTable) rawGetStringHashIC(key string, h uint32) (tvalue, uint32, bool) {
-	nodes := tb.strNodes
+	nodes := tb.nodes
 	if len(nodes) == 0 {
 		return valNil, 0, false
 	}
-	mask := tb.strMask
+	keyBits := tagString | uint64(len(key))
+	keyPtr := unsafe.Pointer(unsafe.StringData(key))
+	mask := tb.hashMask
 	idx := h & mask
 	for {
 		n := &nodes[idx]
@@ -293,7 +266,8 @@ func (tb *LTable) rawGetStringHashIC(key string, h uint32) (tvalue, uint32, bool
 		if st == nodeEmpty {
 			return valNil, 0, false
 		}
-		if n.hash == h && strEqFast(n.key, key) {
+		if n.hash == h && n.key.ptr != nil && n.key.bits == keyBits &&
+			(n.key.ptr == keyPtr || len(key) == 0 || unsafe.String((*byte)(n.key.ptr), len(key)) == key) {
 			if st == nodeLive {
 				return n.val, idx, true
 			}
@@ -315,12 +289,14 @@ func (tb *LTable) rawSetStringHashV(key string, h uint32, value tvalue) (uint32,
 			}
 		}
 	}
+	keyBits := tagString | uint64(len(key))
+	keyPtr := unsafe.Pointer(unsafe.StringData(key))
 	if value.isNil() {
-		nodes := tb.strNodes
+		nodes := tb.nodes
 		if len(nodes) == 0 {
 			return 0, false
 		}
-		mask := tb.strMask
+		mask := tb.hashMask
 		idx := h & mask
 		for {
 			n := &nodes[idx]
@@ -328,23 +304,18 @@ func (tb *LTable) rawSetStringHashV(key string, h uint32, value tvalue) (uint32,
 			if st == nodeEmpty {
 				return 0, false
 			}
-			if n.hash == h && strEqFast(n.key, key) {
+			if n.hash == h && n.key.ptr != nil && n.key.bits == keyBits &&
+				(n.key.ptr == keyPtr || len(key) == 0 || unsafe.String((*byte)(n.key.ptr), len(key)) == key) {
 				if st == nodeLive {
 					n.state = nodeDead
 					n.val = valNil
-					tb.strCount--
+					tb.hashCount--
 					tb.ver++
-					if tb.strCount == 0 {
-						if tb.strUsed == 1 {
-							tb.strCleared = 1
-							tb.strDelHash = h
-						} else {
-							tb.strCleared = 2
-							tb.strDelHash = 0
-						}
-						tb.strNodes = nil
-						tb.strMask = 0
-						tb.strUsed = 0
+					if tb.hashCount == 0 {
+						tb.nodes = nil
+						tb.hashMask = 0
+						tb.hashUsed = 0
+						tb.intHashCount = 0
 					}
 				}
 				return 0, false
@@ -352,13 +323,12 @@ func (tb *LTable) rawSetStringHashV(key string, h uint32, value tvalue) (uint32,
 			idx = (idx + 1) & mask
 		}
 	}
-	nodes := tb.strNodes
+	nodes := tb.nodes
 	if len(nodes) == 0 {
-		tb.initStrNodes(4)
-		nodes = tb.strNodes
+		tb.initNodes(4)
+		nodes = tb.nodes
 	}
-	tb.strCleared = 0
-	mask := tb.strMask
+	mask := tb.hashMask
 	idx := h & mask
 	firstTomb := -1
 	for {
@@ -367,34 +337,35 @@ func (tb *LTable) rawSetStringHashV(key string, h uint32, value tvalue) (uint32,
 		if st == nodeEmpty {
 			if firstTomb >= 0 {
 				t := &nodes[firstTomb]
-				t.key = key
+				t.key = valString(key)
 				t.val = value
 				t.hash = h
 				t.state = nodeLive
-				tb.strCount++
+				tb.hashCount++
 				tb.ver++
 				tb.removedHigh = 0
 				return uint32(firstTomb), false
 			}
-			if int(tb.strUsed)+1 > len(nodes)-(len(nodes)>>2) {
-				tb.rehashStr()
+			if int(tb.hashUsed)+1 > len(nodes)-(len(nodes)>>2) {
+				tb.rehashNodes()
 				return tb.rawSetStringHashV(key, h, value)
 			}
-			n.key = key
+			n.key = valString(key)
 			n.val = value
 			n.hash = h
 			n.state = nodeLive
-			tb.strCount++
-			tb.strUsed++
+			tb.hashCount++
+			tb.hashUsed++
 			tb.ver++
 			tb.removedHigh = 0
 			return idx, false
 		}
-		if n.hash == h && strEqFast(n.key, key) {
+		if n.hash == h && n.key.ptr != nil && n.key.bits == keyBits &&
+			(n.key.ptr == keyPtr || len(key) == 0 || unsafe.String((*byte)(n.key.ptr), len(key)) == key) {
 			existed := st == nodeLive
 			if !existed {
 				n.state = nodeLive
-				tb.strCount++
+				tb.hashCount++
 				tb.ver++
 				tb.removedHigh = 0
 			}
@@ -408,13 +379,13 @@ func (tb *LTable) rawSetStringHashV(key string, h uint32, value tvalue) (uint32,
 	}
 }
 
-func (tb *LTable) rawGetAnyV(key tvalue) tvalue {
-	nodes := tb.anyNodes
+func (tb *LTable) rawGetHashV(key tvalue) tvalue {
+	nodes := tb.nodes
 	if len(nodes) == 0 {
 		return valNil
 	}
 	h := hashValue(key)
-	mask := tb.anyMask
+	mask := tb.hashMask
 	idx := h & mask
 	for {
 		n := &nodes[idx]
@@ -432,13 +403,13 @@ func (tb *LTable) rawGetAnyV(key tvalue) tvalue {
 	}
 }
 
-func (tb *LTable) rawPopAnyV(key tvalue) (tvalue, bool) {
-	nodes := tb.anyNodes
+func (tb *LTable) rawPopHashV(key tvalue) (tvalue, bool) {
+	nodes := tb.nodes
 	if len(nodes) == 0 {
 		return valNil, false
 	}
 	h := hashValue(key)
-	mask := tb.anyMask
+	mask := tb.hashMask
 	idx := h & mask
 	for {
 		n := &nodes[idx]
@@ -453,16 +424,20 @@ func (tb *LTable) rawPopAnyV(key tvalue) (tvalue, bool) {
 				return valNil, false
 			}
 			v := n.val
+			if isPosIntKey(n.key) {
+				tb.intHashCount--
+			}
 			n.state = nodeDead
 			n.key = valNil
 			n.hash = 0
 			n.val = valNil
-			tb.anyCount--
+			tb.hashCount--
 			tb.ver++
-			if tb.anyCount == 0 {
-				tb.anyNodes = nil
-				tb.anyMask = 0
-				tb.anyUsed = 0
+			if tb.hashCount == 0 {
+				tb.nodes = nil
+				tb.hashMask = 0
+				tb.hashUsed = 0
+				tb.intHashCount = 0
 			}
 			return v, true
 		}
@@ -470,17 +445,19 @@ func (tb *LTable) rawPopAnyV(key tvalue) (tvalue, bool) {
 	}
 }
 
-func (tb *LTable) rawSetAnyV(key tvalue, value tvalue) {
+// rawSetHashV inserts, updates, or deletes a non-string key in tb.nodes.
+// String keys must go through rawSetStringHashV so metamethod negative caching stays accurate.
+func (tb *LTable) rawSetHashV(key tvalue, value tvalue) {
 	if key.ptr == nil && key.bits == 0x8000000000000000 {
 		key.bits = 0
 	}
 	h := hashValue(key)
 	if value.isNil() {
-		nodes := tb.anyNodes
+		nodes := tb.nodes
 		if len(nodes) == 0 {
 			return
 		}
-		mask := tb.anyMask
+		mask := tb.hashMask
 		idx := h & mask
 		for {
 			n := &nodes[idx]
@@ -490,27 +467,18 @@ func (tb *LTable) rawSetAnyV(key tvalue, value tvalue) {
 			}
 			if n.hash == h && valRawEqual(n.key, key) {
 				if st == nodeLive {
+					if isPosIntKey(n.key) {
+						tb.intHashCount--
+					}
 					n.state = nodeDead
 					n.val = valNil
-					tb.anyCount--
+					tb.hashCount--
 					tb.ver++
-					if tb.anyCount == 0 {
-						hasScalarNumTomb := false
-						for i := range nodes {
-							if nodes[i].state == nodeDead {
-								if nodes[i].key.ptr != nil {
-									nodes[i].key = valNil
-									nodes[i].hash = 0
-								} else if nodes[i].key.isNumber() && isInteger(nodes[i].key.number()) {
-									hasScalarNumTomb = true
-								}
-							}
-						}
-						if !hasScalarNumTomb {
-							tb.anyNodes = nil
-							tb.anyMask = 0
-							tb.anyUsed = 0
-						}
+					if tb.hashCount == 0 {
+						tb.nodes = nil
+						tb.hashMask = 0
+						tb.hashUsed = 0
+						tb.intHashCount = 0
 					}
 				}
 				return
@@ -518,12 +486,12 @@ func (tb *LTable) rawSetAnyV(key tvalue, value tvalue) {
 			idx = (idx + 1) & mask
 		}
 	}
-	nodes := tb.anyNodes
+	nodes := tb.nodes
 	if len(nodes) == 0 {
-		tb.initAnyNodes(4)
-		nodes = tb.anyNodes
+		tb.initNodes(4)
+		nodes = tb.nodes
 	}
-	mask := tb.anyMask
+	mask := tb.hashMask
 	idx := h & mask
 	firstTomb := -1
 	for {
@@ -536,35 +504,41 @@ func (tb *LTable) rawSetAnyV(key tvalue, value tvalue) {
 				t.val = value
 				t.hash = h
 				t.state = nodeLive
-				tb.anyCount++
+				tb.hashCount++
+				if isPosIntKey(key) {
+					tb.intHashCount++
+				}
 				tb.ver++
 				tb.removedHigh = 0
-				tb.strCleared = 0
 				return
 			}
-			if int(tb.anyUsed)+1 > len(nodes)-(len(nodes)>>2) {
-				tb.rehashAny()
-				tb.rawSetAnyV(key, value)
+			if int(tb.hashUsed)+1 > len(nodes)-(len(nodes)>>2) {
+				tb.rehashNodes()
+				tb.rawSetHashV(key, value)
 				return
 			}
 			n.key = key
 			n.val = value
 			n.hash = h
 			n.state = nodeLive
-			tb.anyCount++
-			tb.anyUsed++
+			tb.hashCount++
+			tb.hashUsed++
+			if isPosIntKey(key) {
+				tb.intHashCount++
+			}
 			tb.ver++
 			tb.removedHigh = 0
-			tb.strCleared = 0
 			return
 		}
 		if n.hash == h && valRawEqual(n.key, key) {
 			if st != nodeLive {
 				n.state = nodeLive
-				tb.anyCount++
+				tb.hashCount++
+				if isPosIntKey(key) {
+					tb.intHashCount++
+				}
 				tb.ver++
 				tb.removedHigh = 0
-				tb.strCleared = 0
 			}
 			n.val = value
 			return
@@ -576,14 +550,14 @@ func (tb *LTable) rawSetAnyV(key tvalue, value tvalue) {
 	}
 }
 
-func (tb *LTable) updateExistingAnyIntV(key int, value tvalue) bool {
-	nodes := tb.anyNodes
+func (tb *LTable) updateExistingHashIntV(key int, value tvalue) bool {
+	nodes := tb.nodes
 	if len(nodes) == 0 {
 		return false
 	}
 	k := valNumber(LNumber(key))
 	h := hashValue(k)
-	mask := tb.anyMask
+	mask := tb.hashMask
 	idx := h & mask
 	for {
 		n := &nodes[idx]
@@ -610,14 +584,14 @@ func (tb *LTable) setArrayIntV(key int, value tvalue) {
 		return
 	}
 	if value.isNil() {
-		if tb.anyCount > 0 {
-			tb.rawSetAnyV(valNumber(LNumber(key)), valNil)
+		if tb.intHashCount > 0 {
+			tb.rawSetHashV(valNumber(LNumber(key)), valNil)
 		}
 		return
 	}
-	// If key already lives in anyNodes, update in place so active pairs()/next()
+	// If key already lives in tb.nodes, update in place so active pairs()/next()
 	// cursors are never invalidated by migrating the key into tb.array.
-	if tb.anyCount > 0 && tb.updateExistingAnyIntV(key, value) {
+	if tb.intHashCount > 0 && tb.updateExistingHashIntV(key, value) {
 		return
 	}
 	limit := alen * 2
@@ -628,7 +602,7 @@ func (tb *LTable) setArrayIntV(key int, value tvalue) {
 		limit = cap(tb.array)
 	}
 	if key > limit {
-		tb.rawSetAnyV(valNumber(LNumber(key)), value)
+		tb.rawSetHashV(valNumber(LNumber(key)), value)
 		return
 	}
 	if tb.array == nil {
@@ -638,25 +612,20 @@ func (tb *LTable) setArrayIntV(key int, value tvalue) {
 		}
 		tb.array = make([]tvalue, 0, initCap)
 	}
-	if tb.anyCount > 0 {
+	if tb.intHashCount > 0 {
 		for i := alen; i < index; i++ {
-			if dv, ok := tb.rawPopAnyV(valNumber(LNumber(i + 1))); ok {
+			if dv, ok := tb.rawPopHashV(valNumber(LNumber(i + 1))); ok {
 				tb.array = append(tb.array, dv)
 			} else {
 				tb.array = append(tb.array, valNil)
 			}
 		}
-		tb.rawPopAnyV(valNumber(LNumber(key)))
+		tb.rawPopHashV(valNumber(LNumber(key)))
 		tb.array = append(tb.array, value)
 		if len(tb.array) >= tb.removedHigh {
 			tb.removedHigh = 0
 		}
 		return
-	}
-	if len(tb.anyNodes) > 0 {
-		tb.anyNodes = nil
-		tb.anyMask = 0
-		tb.anyUsed = 0
 	}
 	if index == alen {
 		tb.array = append(tb.array, value)
@@ -680,13 +649,13 @@ func (tb *LTable) rawGetV(key tvalue) tvalue {
 				return tb.array[idx]
 			}
 		}
-		return tb.rawGetAnyV(key)
+		return tb.rawGetHashV(key)
 	}
 	if (key.bits & tagPtrMask) == tagString {
 		s := key.str()
 		return tb.rawGetStringHashV(s, hashString(s))
 	}
-	return tb.rawGetAnyV(key)
+	return tb.rawGetHashV(key)
 }
 
 func (tb *LTable) rawSetV(key tvalue, value tvalue) {
@@ -703,7 +672,7 @@ func (tb *LTable) rawSetV(key tvalue, value tvalue) {
 				return
 			}
 		}
-		tb.rawSetAnyV(key, value)
+		tb.rawSetHashV(key, value)
 		return
 	}
 	if (key.bits & tagPtrMask) == tagString {
@@ -711,7 +680,7 @@ func (tb *LTable) rawSetV(key tvalue, value tvalue) {
 		tb.rawSetStringHashV(s, hashString(s), value)
 		return
 	}
-	tb.rawSetAnyV(key, value)
+	tb.rawSetHashV(key, value)
 }
 
 func (tb *LTable) rawGetIntV(key int) tvalue {
@@ -719,8 +688,8 @@ func (tb *LTable) rawGetIntV(key int) tvalue {
 	if uint(index) < uint(len(tb.array)) {
 		return tb.array[index]
 	}
-	if tb.anyCount > 0 {
-		return tb.rawGetAnyV(valNumber(LNumber(key)))
+	if tb.intHashCount > 0 || (key < 1 && tb.hashCount > 0) {
+		return tb.rawGetHashV(valNumber(LNumber(key)))
 	}
 	return valNil
 }
@@ -731,7 +700,7 @@ func (tb *LTable) rawSetIntV(key int, value tvalue) {
 		return
 	}
 	if key < 1 || key >= MaxArrayIndex {
-		tb.rawSetAnyV(valNumber(LNumber(key)), value)
+		tb.rawSetHashV(valNumber(LNumber(key)), value)
 		return
 	}
 	tb.setArrayIntV(key, value)
@@ -741,17 +710,12 @@ func (tb *LTable) appendV(value tvalue) {
 	if value.isNil() {
 		return
 	}
-	if tb.anyCount > 0 || len(tb.array)+1 >= MaxArrayIndex {
+	if tb.intHashCount > 0 || len(tb.array)+1 >= MaxArrayIndex {
 		tb.rawSetIntV(tb.Len()+1, value)
 		return
 	}
 	if tb.array == nil {
 		tb.array = make([]tvalue, 0, defaultArrayCap)
-	}
-	if len(tb.anyNodes) > 0 {
-		tb.anyNodes = nil
-		tb.anyMask = 0
-		tb.anyUsed = 0
 	}
 	if len(tb.array) == 0 || !tb.array[len(tb.array)-1].isNil() {
 		tb.array = append(tb.array, value)
@@ -764,7 +728,7 @@ func (tb *LTable) appendV(value tvalue) {
 }
 
 func (tb *LTable) insertV(i int, value tvalue) {
-	if tb.anyCount > 0 || len(tb.array)+1 >= MaxArrayIndex || (len(tb.array) > 0 && tb.array[len(tb.array)-1].isNil()) {
+	if tb.intHashCount > 0 || len(tb.array)+1 >= MaxArrayIndex || (len(tb.array) > 0 && tb.array[len(tb.array)-1].isNil()) {
 		n := tb.Len()
 		if i > n {
 			tb.rawSetIntV(i, value)
@@ -791,12 +755,7 @@ func (tb *LTable) insertV(i int, value tvalue) {
 		tb.rawSetV(valNumber(LNumber(i)), value)
 		return
 	}
-	if len(tb.anyNodes) > 0 {
-		tb.anyNodes = nil
-		tb.anyMask = 0
-		tb.anyUsed = 0
-	}
-	i -= 1
+	i--
 	tb.array = append(tb.array, valNil)
 	copy(tb.array[i+1:], tb.array[i:])
 	tb.array[i] = value
@@ -806,28 +765,29 @@ func (tb *LTable) insertV(i int, value tvalue) {
 }
 
 func (tb *LTable) removeV(pos int) tvalue {
-	if tb.anyCount > 0 {
-		n := tb.Len()
-		if n == 0 || pos > n {
-			return valNil
-		}
-		if pos <= 0 || pos == n {
-			oldval := tb.rawGetIntV(n)
-			tb.rawSetIntV(n, valNil)
-			if n == len(tb.array) {
-				tb.array = tb.array[:n-1]
-				if n > tb.removedHigh {
-					tb.removedHigh = n
-				}
-				tb.ver++
+	n := tb.Len()
+	if n == 0 || pos > n {
+		return valNil
+	}
+	if pos <= 0 || pos == n {
+		if n == len(tb.array) {
+			oldval := tb.array[n-1]
+			tb.array[n-1] = valNil
+			tb.array = tb.array[:n-1]
+			if n > tb.removedHigh {
+				tb.removedHigh = n
 			}
+			tb.ver++
 			return oldval
 		}
-		oldval := tb.rawGetIntV(pos)
-		for k := pos; k < n; k++ {
-			tb.rawSetIntV(k, tb.rawGetIntV(k+1))
-		}
+		oldval := tb.rawGetIntV(n)
 		tb.rawSetIntV(n, valNil)
+		return oldval
+	}
+	if tb.intHashCount == 0 && n <= len(tb.array) {
+		oldval := tb.array[pos-1]
+		copy(tb.array[pos-1:n-1], tb.array[pos:n])
+		tb.array[n-1] = valNil
 		if n == len(tb.array) {
 			tb.array = tb.array[:n-1]
 			if n > tb.removedHigh {
@@ -837,50 +797,19 @@ func (tb *LTable) removeV(pos int) tvalue {
 		}
 		return oldval
 	}
-	if tb.array == nil {
-		return valNil
+	oldval := tb.rawGetIntV(pos)
+	for k := pos; k < n; k++ {
+		tb.rawSetIntV(k, tb.rawGetIntV(k+1))
 	}
-	larray := len(tb.array)
-	if larray == 0 {
-		return valNil
-	}
-	if tb.array[larray-1].isNil() {
-		n := tb.Len()
-		if n == 0 || pos > n {
-			return valNil
-		}
-		if pos <= 0 || pos == n {
-			oldval := tb.array[n-1]
-			tb.array[n-1] = valNil
-			return oldval
-		}
-		oldval := tb.array[pos-1]
-		copy(tb.array[pos-1:n-1], tb.array[pos:n])
+	if n == len(tb.array) {
 		tb.array[n-1] = valNil
-		return oldval
-	}
-	i := pos - 1
-	oldval := valNil
-	switch {
-	case i >= larray:
-		// nothing to do
-	case i == larray-1 || i < 0:
-		oldval = tb.array[larray-1]
-		tb.array[larray-1] = valNil
-		tb.array = tb.array[:larray-1]
-		if larray > tb.removedHigh {
-			tb.removedHigh = larray
+		tb.array = tb.array[:n-1]
+		if n > tb.removedHigh {
+			tb.removedHigh = n
 		}
 		tb.ver++
-	default:
-		oldval = tb.array[i]
-		copy(tb.array[i:], tb.array[i+1:])
-		tb.array[larray-1] = valNil
-		tb.array = tb.array[:larray-1]
-		if larray > tb.removedHigh {
-			tb.removedHigh = larray
-		}
-		tb.ver++
+	} else {
+		tb.rawSetIntV(n, valNil)
 	}
 	return oldval
 }
@@ -893,60 +822,10 @@ func (tb *LTable) nextCursorV(key tvalue) (tvalue, tvalue, uint8, int, bool) {
 				return valNumber(LNumber(i + 1)), v, iterSecArray, i + 1, true
 			}
 		}
-		if tb.strCount > 0 {
-			for i := range tb.strNodes {
-				if tb.strNodes[i].state == nodeLive {
-					return valString(tb.strNodes[i].key), tb.strNodes[i].val, iterSecStr, i + 1, true
-				}
-			}
-		}
-		if tb.anyCount > 0 {
-			for i := range tb.anyNodes {
-				if tb.anyNodes[i].state == nodeLive {
-					return tb.anyNodes[i].key, tb.anyNodes[i].val, iterSecAny, i + 1, true
-				}
-			}
-		}
-		return valNil, valNil, 0, 0, false
-	}
-
-	if key.isString() {
-		nodes := tb.strNodes
-		if len(nodes) > 0 {
-			s := key.str()
-			h := hashString(s)
-			mask := tb.strMask
-			idx := h & mask
-			for {
-				n := &nodes[idx]
-				if n.state == nodeEmpty {
-					break
-				}
-				if n.hash == h && strEqFast(n.key, s) {
-					if tb.strCount > 0 {
-						for i := int(idx) + 1; i < len(nodes); i++ {
-							if nodes[i].state == nodeLive {
-								return valString(nodes[i].key), nodes[i].val, iterSecStr, i + 1, true
-							}
-						}
-					}
-					if tb.anyCount > 0 {
-						for i := range tb.anyNodes {
-							if tb.anyNodes[i].state == nodeLive {
-								return tb.anyNodes[i].key, tb.anyNodes[i].val, iterSecAny, i + 1, true
-							}
-						}
-					}
-					return valNil, valNil, 0, 0, false
-				}
-				idx = (idx + 1) & mask
-			}
-		} else if tb.strCleared != 0 && tb.anyCount > 0 {
-			if tb.strCleared == 2 || hashString(key.str()) == tb.strDelHash {
-				for i := range tb.anyNodes {
-					if tb.anyNodes[i].state == nodeLive {
-						return tb.anyNodes[i].key, tb.anyNodes[i].val, iterSecAny, i + 1, true
-					}
+		if tb.hashCount > 0 {
+			for i := range tb.nodes {
+				if tb.nodes[i].state == nodeLive {
+					return tb.nodes[i].key, tb.nodes[i].val, iterSecHash, i + 1, true
 				}
 			}
 		}
@@ -955,25 +834,32 @@ func (tb *LTable) nextCursorV(key tvalue) (tvalue, tvalue, uint8, int, bool) {
 
 	if key.isNumber() {
 		kv := key.number()
-		if isInteger(kv) {
+		if kv >= 1 && kv <= LNumber(len(tb.array)) {
 			index := int(kv)
-			if index >= 1 && index <= len(tb.array) {
+			if LNumber(index) == kv {
 				for ; index < len(tb.array); index++ {
 					if v := tb.array[index]; !v.isNil() {
 						return valNumber(LNumber(index + 1)), v, iterSecArray, index + 1, true
 					}
 				}
-				if tb.strCount > 0 {
-					for i := range tb.strNodes {
-						if tb.strNodes[i].state == nodeLive {
-							return valString(tb.strNodes[i].key), tb.strNodes[i].val, iterSecStr, i + 1, true
+				if tb.hashCount > 0 {
+					for i := range tb.nodes {
+						if tb.nodes[i].state == nodeLive {
+							return tb.nodes[i].key, tb.nodes[i].val, iterSecHash, i + 1, true
 						}
 					}
 				}
-				if tb.anyCount > 0 {
-					for i := range tb.anyNodes {
-						if tb.anyNodes[i].state == nodeLive {
-							return tb.anyNodes[i].key, tb.anyNodes[i].val, iterSecAny, i + 1, true
+				return valNil, valNil, 0, 0, false
+			}
+		} else if tb.removedHigh > len(tb.array) && kv >= 1 && kv <= LNumber(tb.removedHigh) {
+			// Continue traversal into hash nodes after table.remove shrinks tb.array
+			// below the active key, ignoring any stale tombstones from before array growth.
+			index := int(kv)
+			if LNumber(index) == kv {
+				if tb.hashCount > 0 {
+					for i := range tb.nodes {
+						if tb.nodes[i].state == nodeLive {
+							return tb.nodes[i].key, tb.nodes[i].val, iterSecHash, i + 1, true
 						}
 					}
 				}
@@ -982,10 +868,10 @@ func (tb *LTable) nextCursorV(key tvalue) (tvalue, tvalue, uint8, int, bool) {
 		}
 	}
 
-	if len(tb.anyNodes) > 0 {
-		nodes := tb.anyNodes
+	if len(tb.nodes) > 0 {
+		nodes := tb.nodes
 		h := hashValue(key)
-		mask := tb.anyMask
+		mask := tb.hashMask
 		idx := h & mask
 		for {
 			n := &nodes[idx]
@@ -993,40 +879,16 @@ func (tb *LTable) nextCursorV(key tvalue) (tvalue, tvalue, uint8, int, bool) {
 				break
 			}
 			if n.hash == h && valRawEqual(n.key, key) {
-				if tb.anyCount > 0 {
+				if tb.hashCount > 0 {
 					for i := int(idx) + 1; i < len(nodes); i++ {
 						if nodes[i].state == nodeLive {
-							return nodes[i].key, nodes[i].val, iterSecAny, i + 1, true
+							return nodes[i].key, nodes[i].val, iterSecHash, i + 1, true
 						}
 					}
 				}
 				return valNil, valNil, 0, 0, false
 			}
 			idx = (idx + 1) & mask
-		}
-	}
-	// If key was an array key removed via table.remove (shrinking len(tb.array) below key),
-	// continue traversal into strNodes and anyNodes rather than terminating early.
-	if tb.removedHigh > len(tb.array) && key.isNumber() {
-		kv := key.number()
-		if isInteger(kv) {
-			index := int(kv)
-			if index > len(tb.array) && index <= tb.removedHigh {
-				if tb.strCount > 0 {
-					for i := range tb.strNodes {
-						if tb.strNodes[i].state == nodeLive {
-							return valString(tb.strNodes[i].key), tb.strNodes[i].val, iterSecStr, i + 1, true
-						}
-					}
-				}
-				if tb.anyCount > 0 {
-					for i := range tb.anyNodes {
-						if tb.anyNodes[i].state == nodeLive {
-							return tb.anyNodes[i].key, tb.anyNodes[i].val, iterSecAny, i + 1, true
-						}
-					}
-				}
-			}
 		}
 	}
 	return valNil, valNil, 0, 0, false
@@ -1054,12 +916,12 @@ func (tb *LTable) Len() int {
 		}
 		return i
 	}
-	if tb.anyCount == 0 {
+	if tb.intHashCount == 0 {
 		return j
 	}
 	i := j
 	j++
-	for !tb.rawGetAnyV(valNumber(LNumber(j))).isNil() {
+	for !tb.rawGetHashV(valNumber(LNumber(j))).isNil() {
 		i = j
 		j *= 2
 		if j < 0 {
@@ -1072,7 +934,7 @@ func (tb *LTable) Len() int {
 	}
 	for j-i > 1 {
 		m := int(uint(i+j) >> 1)
-		if tb.rawGetAnyV(valNumber(LNumber(m))).isNil() {
+		if tb.rawGetHashV(valNumber(LNumber(m))).isNil() {
 			j = m
 		} else {
 			i = m
@@ -1102,9 +964,9 @@ func (tb *LTable) MaxN() int {
 			}
 		}
 	}
-	if tb.anyCount > 0 {
-		for i := range tb.anyNodes {
-			n := &tb.anyNodes[i]
+	if tb.intHashCount > 0 {
+		for i := range tb.nodes {
+			n := &tb.nodes[i]
 			if n.state == nodeLive && n.key.isNumber() {
 				num := n.key.number()
 				if isArrayKey(num) {
@@ -1180,19 +1042,10 @@ func (tb *LTable) ForEach(cb func(LValue, LValue)) {
 			cb(LNumber(i+1), valToLValue(v))
 		}
 	}
-	if tb.strCount > 0 {
-		snodes := tb.strNodes
-		for i := range snodes {
-			n := &snodes[i]
-			if n.state == nodeLive {
-				cb(LString(n.key), valToLValue(n.val))
-			}
-		}
-	}
-	if tb.anyCount > 0 {
-		anodes := tb.anyNodes
-		for i := range anodes {
-			n := &anodes[i]
+	if tb.hashCount > 0 {
+		nodes := tb.nodes
+		for i := range nodes {
+			n := &nodes[i]
 			if n.state == nodeLive {
 				cb(valToLValue(n.key), valToLValue(n.val))
 			}
@@ -1205,6 +1058,3 @@ func (tb *LTable) Next(key LValue) (LValue, LValue) {
 	k, v := tb.nextV(valFromLValue(key))
 	return valToLValue(k), valToLValue(v)
 }
-
-// Ensure math import used when needed
-var _ = math.IsNaN

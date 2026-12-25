@@ -38,7 +38,7 @@ Forked from [yuin/gopher-lua](https://github.com/yuin/gopher-lua), `gluavm` serv
 - **Pure Go, zero cgo, zero external runtime dependencies**: compiles everywhere standard Go compiles (including 32-bit targets) and passes `-d=checkptr` and `-race`.
 - **16-byte Go-GC-safe tagged value representation**: internal VM registers, upvalues, and table storage avoid `LValue` interface boxing on hot paths while keeping the public `LValue` Go API intact.
 - **Single-loop specialized bytecode VM**: cached frame/register locals, specialized arithmetic/comparison/table instructions, devirtualized call-frame stack with upfront entry capacity checks, and amortized `context.Context` cancellation checks.
-- **Flat three-part `LTable` with inline caches**: dense array storage, open-addressing string hash table, generic/sparse hash table, negative metamethod bitmask caching, per-`LState` field inline caches, and pointer-free `pairs`/`ipairs` iteration cursor caches.
+- **Flat two-part `LTable` with inline caches**: dense array storage, unified open-addressing hash table, negative metamethod bitmask caching, per-`LState` field inline caches, and pointer-free `pairs`/`ipairs` iteration cursor caches.
 - **Fast-path built-in dispatch**: streamlined execution paths for high-frequency `base`, `math`, `string`, and `table` functions.
 - **Optional unboxed host boundary APIs**: `PushNumber`, `GetNumber`, `PushString`, `GetString`, `PushBool`, `GetBool`, `PushNil`, and `GetType` eliminate interface boxing across tight Go ↔ Lua call loops.
 

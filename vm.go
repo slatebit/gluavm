@@ -97,7 +97,7 @@ func mainLoop(L *LState, baseSp int) {
 			icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
 			ic := &L.ic[icIdx]
 			if ic.tbID == env.icID && ic.ver == env.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) {
-				regArr[lbase+A] = env.strNodes[ic.slot].val
+				regArr[lbase+A] = env.nodes[ic.slot].val
 				continue
 			}
 			key := proto.stringConstants[Bx]
@@ -126,7 +126,7 @@ func mainLoop(L *LState, baseSp int) {
 				icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
 				ic := &L.ic[icIdx]
 				if ic.tbID == env.icID && ic.ver == env.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) {
-					env.strNodes[ic.slot].val = v
+					env.nodes[ic.slot].val = v
 					continue
 				}
 			}
@@ -186,13 +186,13 @@ func mainLoop(L *LState, baseSp int) {
 				icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
 				ic := &L.ic[icIdx]
 				if ic.tbID == tb.icID && ic.ver == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) {
-					regArr[lbase+A] = tb.strNodes[ic.slot].val
+					regArr[lbase+A] = tb.nodes[ic.slot].val
 					continue
 				}
 				kidx := C & ^opBitRk
 				key := proto.stringConstants[kidx]
 				h := proto.strConstHashes[kidx]
-				if tb.strCount > 0 {
+				if tb.hashCount > 0 {
 					v, slot, hit := tb.rawGetStringHashIC(key, h)
 					if hit {
 						if tb.icID != 0 && proto.icID != 0 {
@@ -279,7 +279,7 @@ func mainLoop(L *LState, baseSp int) {
 					icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
 					ic := &L.ic[icIdx]
 					if ic.tbID == tb.icID && ic.ver == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) {
-						tb.strNodes[ic.slot].val = val
+						tb.nodes[ic.slot].val = val
 						continue
 					}
 				}
@@ -324,13 +324,13 @@ func mainLoop(L *LState, baseSp int) {
 				icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
 				ic := &L.ic[icIdx]
 				if ic.tbID == tb.icID && ic.ver == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) {
-					regArr[lbase+A] = tb.strNodes[ic.slot].val
+					regArr[lbase+A] = tb.nodes[ic.slot].val
 					continue
 				}
 				kidx := C & ^opBitRk
 				key := proto.stringConstants[kidx]
 				h := proto.strConstHashes[kidx]
-				if tb.strCount > 0 {
+				if tb.hashCount > 0 {
 					v, slot, hit := tb.rawGetStringHashIC(key, h)
 					if hit {
 						if tb.icID != 0 && proto.icID != 0 {
@@ -1064,7 +1064,7 @@ func mainLoop(L *LState, baseSp int) {
 							}
 							pc++
 							continue
-						} else if tb.anyCount == 0 && nextIdx > len(tb.array) {
+						} else if tb.intHashCount == 0 && nextIdx > len(tb.array) {
 							pc++
 							continue
 						}
@@ -1075,16 +1075,16 @@ func mainLoop(L *LState, baseSp int) {
 						ctrl := regArr[RA+2]
 						ic := &L.iterCache[RA&3]
 						if !ctrl.isNil() && ic.regIdx == RA && ic.tbID == tb.icID && ic.ver == tb.ver && ic.tbID != 0 {
-							if ic.sec == iterSecStr {
-								nodes := tb.strNodes
+							if ic.sec == iterSecHash {
+								nodes := tb.nodes
 								pos := ic.idx - 1
-								if ctrl.isString() && uint(pos) < uint(len(nodes)) &&
-									nodes[pos].state == nodeLive && strEqFast(nodes[pos].key, ctrl.str()) {
+								if uint(pos) < uint(len(nodes)) && nodes[pos].state == nodeLive &&
+									((!ctrl.isExternal() && nodes[pos].key.ptr == ctrl.ptr && nodes[pos].key.bits == ctrl.bits) || valRawEqual(nodes[pos].key, ctrl)) {
 									slen := len(nodes)
 									hitNext := false
 									for i := ic.idx; i < slen; i++ {
 										if nodes[i].state == nodeLive {
-											rk := valString(nodes[i].key)
+											rk := nodes[i].key
 											regArr[RA+2] = rk
 											regArr[RA+3] = rk
 											if C >= 2 {
@@ -1106,10 +1106,8 @@ func mainLoop(L *LState, baseSp int) {
 										}
 										continue
 									}
-									if tb.anyCount == 0 {
-										pc++
-										continue
-									}
+									pc++
+									continue
 								}
 							} else if ic.sec == iterSecArray {
 								if ctrl.isNumber() && ctrl.number() == LNumber(ic.idx) {
@@ -1140,7 +1138,7 @@ func mainLoop(L *LState, baseSp int) {
 										}
 										continue
 									}
-									if tb.strCount == 0 && tb.anyCount == 0 {
+									if tb.hashCount == 0 {
 										pc++
 										continue
 									}
@@ -1359,7 +1357,7 @@ func mainLoop(L *LState, baseSp int) {
 						regArr[lbase+A] = v
 						continue
 					}
-				} else if tb.anyCount == 0 && tb.Metatable == LNil {
+				} else if tb.intHashCount == 0 && tb.Metatable == LNil {
 					setSlotNil(&regArr[lbase+A])
 					continue
 				}

@@ -71,7 +71,7 @@ func opSetTableSlowV(L *LState, obj, key, val tvalue) ([]tvalue, *callFrame) {
 					tb.setArrayIntV(int(n), val)
 					return L.reg.array, L.currentFrame
 				}
-				tb.rawSetAnyV(key, val)
+				tb.rawSetHashV(key, val)
 				return L.reg.array, L.currentFrame
 			}
 			if key.isNil() {
@@ -100,7 +100,7 @@ func opGetTableKSSlowV(L *LState, proto *FunctionProto, lbase, A int, obj tvalue
 	}
 	if obj.isTable() {
 		tb := obj.table()
-		if tb.strCount > 0 {
+		if tb.hashCount > 0 {
 			if v := tb.rawGetStringHashV(key, h); !v.isNil() {
 				L.reg.array[lbase+A] = v
 				return L.reg.array, L.currentFrame
@@ -177,7 +177,7 @@ func opSelfSlowV(L *LState, proto *FunctionProto, lbase, A int, selfobj tvalue, 
 		tb := selfobj.table()
 		key := keyVal.str()
 		h := hashString(key)
-		if tb.strCount > 0 {
+		if tb.hashCount > 0 {
 			if v := tb.rawGetStringHashV(key, h); !v.isNil() {
 				L.reg.array[lbase+A] = v
 				return L.reg.array, L.currentFrame

@@ -150,14 +150,7 @@ const (
 	nodeDead
 )
 
-type strNode struct {
-	key   string
-	val   tvalue
-	hash  uint32
-	state uint8
-}
-
-type anyNode struct {
+type hashNode struct {
 	key   tvalue
 	val   tvalue
 	hash  uint32
@@ -167,21 +160,16 @@ type anyNode struct {
 type LTable struct {
 	Metatable LValue
 
-	array       []tvalue
-	strNodes    []strNode
-	anyNodes    []anyNode
-	strMask     uint32
-	strCount    uint32
-	strUsed     uint32
-	anyMask     uint32
-	anyCount    uint32
-	anyUsed     uint32
-	ver         uint64
-	icID        uint64
-	removedHigh int
-	strDelHash  uint32
-	nomm        uint8
-	strCleared  uint8
+	array        []tvalue
+	nodes        []hashNode
+	hashMask     uint32
+	hashCount    uint32
+	hashUsed     uint32
+	intHashCount uint32
+	removedHigh  int
+	ver          uint64
+	icID         uint64
+	nomm         uint8
 }
 
 func (tb *LTable) String() string   { return fmt.Sprintf("table: %p", tb) }
@@ -229,8 +217,7 @@ var emptyFieldIC [fieldICSize]fieldIC
 
 const (
 	iterSecArray uint8 = 0
-	iterSecStr   uint8 = 1
-	iterSecAny   uint8 = 2
+	iterSecHash  uint8 = 1
 )
 
 type iterCursor struct {

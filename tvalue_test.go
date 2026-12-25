@@ -405,9 +405,9 @@ func TestExternalValueSemantics(t *testing.T) {
 				t.Fatalf("bad key #%d (%T) bypassed L.RawSet validation", i, k)
 			}
 		}
-		if tb.anyCount != 0 {
+		if tb.hashCount != 0 {
 			L.Close()
-			t.Fatalf("expected tb.anyCount == 0, got %d", tb.anyCount)
+			t.Fatalf("expected tb.hashCount == 0, got %d", tb.hashCount)
 		}
 		L.Close()
 	}
