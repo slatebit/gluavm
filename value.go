@@ -23,7 +23,11 @@ const (
 var lValueNames = [9]string{"nil", "boolean", "number", "string", "function", "userdata", "thread", "table", "channel"}
 
 func (vt LValueType) String() string {
-	return lValueNames[int(vt)]
+	idx := int(vt)
+	if idx < 0 || idx >= len(lValueNames) {
+		return fmt.Sprintf("type(%d)", idx)
+	}
+	return lValueNames[idx]
 }
 
 type LValue interface {

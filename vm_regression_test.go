@@ -678,6 +678,37 @@ func TestVMExecutionAndErrorRecovery(t *testing.T) {
 		}
 		L.Close()
 	}
+
+	// OP_VARARG registry overflow must report the accurate source line of the vararg expansion.
+	{
+		L := NewState(Options{RegistrySize: 128})
+		fn, err := L.LoadString("local function noop() end\nlocal function f(...)\n  noop()\n  return ...\nend\nreturn f\n")
+		if err != nil {
+			L.Close()
+			t.Fatal(err)
+		}
+		L.Push(fn)
+		if err := L.PCall(0, 1, nil); err != nil {
+			L.Close()
+			t.Fatal(err)
+		}
+		f := L.Get(-1)
+		L.Pop(1)
+		L.Push(f)
+		for i := 0; i < 70; i++ {
+			L.Push(LNumber(i))
+		}
+		err = L.PCall(70, MultRet, nil)
+		if err == nil || !strings.Contains(err.Error(), "registry overflow") {
+			L.Close()
+			t.Fatalf("expected registry overflow error from OP_VARARG, got %v", err)
+		}
+		if !strings.Contains(err.Error(), ":4:") {
+			L.Close()
+			t.Fatalf("expected OP_VARARG overflow traceback at line 4, got: %v", err)
+		}
+		L.Close()
+	}
 }
 
 func TestFastFuncAndContextCancellation(t *testing.T) {

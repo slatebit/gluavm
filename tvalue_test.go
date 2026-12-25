@@ -3,6 +3,7 @@ package lua
 import (
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -417,5 +418,80 @@ func TestExternalValueSemantics(t *testing.T) {
 		if v.Type() != LTNil || v.String() != "nil" || valToLValue(v) != LNil {
 			t.Fatalf("inconsistent abnormal scalar tvalue: Type=%v String=%q LValue=%v", v.Type(), v.String(), valToLValue(v))
 		}
+	}
+
+	// Native LString compared with custom external LTString via <, <=, and L.LessThan
+	// must raise a comparison error when no metamethod is set, and honor shared __lt/__le
+	// metamethods symmetrically when set, without ever reinterpreting externalBox as a string.
+	{
+		L := NewState()
+		extStr := customStringExternalValue{s: "z"}
+		L.SetGlobal("extstr", extStr)
+		if err := L.DoString(`
+			local ok1, e1 = pcall(function() return "a" < extstr end)
+			assert(not ok1 and string.find(tostring(e1), "attempt to compare"), tostring(e1))
+			local ok2, e2 = pcall(function() return extstr < "a" end)
+			assert(not ok2 and string.find(tostring(e2), "attempt to compare"), tostring(e2))
+			local ok3, e3 = pcall(function() return "a" <= extstr end)
+			assert(not ok3 and string.find(tostring(e3), "attempt to compare"), tostring(e3))
+			local ok4, e4 = pcall(function() return extstr <= "a" end)
+			assert(not ok4 and string.find(tostring(e4), "attempt to compare"), tostring(e4))
+		`); err != nil {
+			L.Close()
+			t.Fatal(err)
+		}
+		var caughtErr *ApiError
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if ae, ok := r.(*ApiError); ok {
+						caughtErr = ae
+					} else {
+						t.Fatalf("expected *ApiError panic, got %T: %v", r, r)
+					}
+				}
+			}()
+			_ = L.LessThan(LString("a"), extStr)
+		}()
+		if caughtErr == nil || !strings.Contains(caughtErr.Error(), "attempt to compare") {
+			L.Close()
+			t.Fatalf("expected comparison *ApiError from L.LessThan, got %v", caughtErr)
+		}
+
+		// With a shared __lt / __le metatable on LTString, comparisons work symmetrically.
+		mt := L.GetMetatable(LString("a")).(*LTable)
+		mt.RawSetString("__lt", L.NewFunction(func(ls *LState) int {
+			ls.PushBool(ls.Get(1).String() < ls.Get(2).String())
+			return 1
+		}))
+		mt.RawSetString("__le", L.NewFunction(func(ls *LState) int {
+			ls.PushBool(ls.Get(1).String() <= ls.Get(2).String())
+			return 1
+		}))
+		if err := L.DoString(`
+			assert(("a" < extstr) == true)
+			assert((extstr < "a") == false)
+			assert(("a" <= extstr) == true)
+			assert((extstr <= "z") == true)
+			assert((extstr <= "a") == false)
+		`); err != nil {
+			L.Close()
+			t.Fatal(err)
+		}
+		if !L.LessThan(LString("a"), extStr) || L.LessThan(extStr, LString("a")) {
+			L.Close()
+			t.Fatalf("expected L.LessThan to honor shared __lt symmetrically")
+		}
+
+		// Custom LValueType >= 9 error formatting must not panic with index out of range.
+		L.SetGlobal("t9", &customType9Value{id: 1})
+		if err := L.DoString(`
+			local ok, e = pcall(function() return t9 < 1 end)
+			assert(not ok and string.find(tostring(e), "attempt to compare"), tostring(e))
+		`); err != nil {
+			L.Close()
+			t.Fatal(err)
+		}
+		L.Close()
 	}
 }

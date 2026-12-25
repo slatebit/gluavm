@@ -1,10 +1,6 @@
 package lua
 
-import (
-	"fmt"
-	"math"
-	"strings"
-)
+import "math"
 
 const ctxCheckInterval = 128
 
@@ -109,24 +105,15 @@ func mainLoop(L *LState, baseSp int) {
 			v, slot, hit := env.rawGetStringHashIC(key, h)
 			if hit {
 				if env.icID != 0 && proto.icID != 0 {
-					if L.ic == &emptyFieldIC {
-						L.ic = new([fieldICSize]fieldIC)
-						ic = &L.ic[icIdx]
-					}
-					ic.tbID = env.icID
-					ic.protoID = proto.icID
-					ic.pc = uint32(pc)
-					ic.ver = env.ver
-					ic.slot = slot
+					L.storeFieldIC(icIdx, env.icID, proto.icID, uint32(pc), env.ver, slot)
 				}
 				regArr[lbase+A] = v
 				continue
 			}
 			if env.Metatable != LNil {
 				cf.Pc = pc
-				v = L.getFieldStringHashV(valTable(env), key, h)
-				regArr = reg.array
-				cf = L.currentFrame
+				regArr, cf = opGetFieldStringSlowV(L, lbase+A, valTable(env), key, h)
+				continue
 			}
 			regArr[lbase+A] = v
 
@@ -148,23 +135,13 @@ func mainLoop(L *LState, baseSp int) {
 			if env.Metatable == LNil {
 				slot, existed := env.rawSetStringHashV(key, h, v)
 				if existed && env.icID != 0 && proto.icID != 0 {
-					if L.ic == &emptyFieldIC {
-						L.ic = new([fieldICSize]fieldIC)
-					}
 					icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
-					ic := &L.ic[icIdx]
-					ic.tbID = env.icID
-					ic.protoID = proto.icID
-					ic.pc = uint32(pc)
-					ic.ver = env.ver
-					ic.slot = slot
+					L.storeFieldIC(icIdx, env.icID, proto.icID, uint32(pc), env.ver, slot)
 				}
-			} else {
-				cf.Pc = pc
-				L.setFieldStringHashV(valTable(env), key, h, v)
-				regArr = reg.array
-				cf = L.currentFrame
+				continue
 			}
+			cf.Pc = pc
+			regArr, cf = opSetFieldStringSlowV(L, valTable(env), key, h, v)
 
 		case OP_GETTABLE:
 			A := int(inst>>18) & 0xff
@@ -197,76 +174,30 @@ func mainLoop(L *LState, baseSp int) {
 				}
 			}
 			cf.Pc = pc
-			v := L.getFieldV(obj, key)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opGetTableSlowV(L, lbase+A, obj, key)
 
 		case OP_GETTABLEKS:
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
 			obj := regArr[lbase+B]
-			isConst := (C & opBitRk) != 0
-			if obj.isTable() {
+			if obj.isTable() && (C&opBitRk) != 0 {
 				tb := obj.table()
-				if isConst {
-					icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
-					ic := &L.ic[icIdx]
-					if ic.tbID == tb.icID && ic.ver == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) {
-						regArr[lbase+A] = tb.strNodes[ic.slot].val
-						continue
-					}
-					kidx := C & ^opBitRk
-					key := proto.stringConstants[kidx]
-					h := proto.strConstHashes[kidx]
-					if tb.strCount > 0 {
-						v, slot, hit := tb.rawGetStringHashIC(key, h)
-						if hit {
-							if tb.icID != 0 && proto.icID != 0 {
-								if L.ic == &emptyFieldIC {
-									L.ic = new([fieldICSize]fieldIC)
-									ic = &L.ic[icIdx]
-								}
-								ic.tbID = tb.icID
-								ic.protoID = proto.icID
-								ic.pc = uint32(pc)
-								ic.ver = tb.ver
-								ic.slot = slot
-							}
-							regArr[lbase+A] = v
-							continue
-						}
-					}
-					if tb.Metatable == LNil {
-						setSlotNil(&regArr[lbase+A])
-						continue
-					}
-					if mt, ok := tb.Metatable.(*LTable); ok {
-						mi := mt.fastMetaV(mmIndex, "__index", mmHashIndex)
-						if mi.isNil() {
-							setSlotNil(&regArr[lbase+A])
-							continue
-						}
-						if mi.isTable() {
-							if mv := mi.table().rawGetStringHashV(key, h); !mv.isNil() {
-								regArr[lbase+A] = mv
-								continue
-							}
-						}
-					}
-					cf.Pc = pc
-					v := L.getFieldStringHashV(obj, key, h)
-					regArr = reg.array
-					cf = L.currentFrame
-					regArr[lbase+A] = v
+				icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
+				ic := &L.ic[icIdx]
+				if ic.tbID == tb.icID && ic.ver == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) {
+					regArr[lbase+A] = tb.strNodes[ic.slot].val
 					continue
 				}
-				key := regArr[lbase+C].str()
-				h := hashString(key)
+				kidx := C & ^opBitRk
+				key := proto.stringConstants[kidx]
+				h := proto.strConstHashes[kidx]
 				if tb.strCount > 0 {
-					v := tb.rawGetStringHashV(key, h)
-					if !v.isNil() {
+					v, slot, hit := tb.rawGetStringHashIC(key, h)
+					if hit {
+						if tb.icID != 0 && proto.icID != 0 {
+							L.storeFieldIC(icIdx, tb.icID, proto.icID, uint32(pc), tb.ver, slot)
+						}
 						regArr[lbase+A] = v
 						continue
 					}
@@ -289,27 +220,11 @@ func mainLoop(L *LState, baseSp int) {
 					}
 				}
 				cf.Pc = pc
-				v := L.getFieldStringHashV(obj, key, h)
-				regArr = reg.array
-				cf = L.currentFrame
-				regArr[lbase+A] = v
+				regArr, cf = opGetFieldStringSlowV(L, lbase+A, obj, key, h)
 				continue
 			}
-			var key string
-			var h uint32
-			if isConst {
-				kidx := C & ^opBitRk
-				key = proto.stringConstants[kidx]
-				h = proto.strConstHashes[kidx]
-			} else {
-				key = regArr[lbase+C].str()
-				h = hashString(key)
-			}
 			cf.Pc = pc
-			v := L.getFieldStringHashV(obj, key, h)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opGetTableKSSlowV(L, proto, lbase, A, obj, C)
 
 		case OP_SETTABLE:
 			A := int(inst>>18) & 0xff
@@ -337,29 +252,15 @@ func mainLoop(L *LState, baseSp int) {
 							tb.array[idx] = val
 							continue
 						}
-						if math.IsNaN(float64(n)) {
-							cf.Pc = pc
-							L.RaiseError("table index is NaN")
-						}
-						if isArrayKey(n) {
-							tb.setArrayIntV(int(n), val)
-							continue
-						}
-						tb.rawSetAnyV(key, val)
+					} else if key.isString() {
+						s := key.str()
+						tb.rawSetStringHashV(s, hashString(s), val)
 						continue
 					}
-					if key.isNil() {
-						cf.Pc = pc
-						L.RaiseError("table index is nil")
-					}
-					tb.rawSetV(key, val)
-					continue
 				}
 			}
 			cf.Pc = pc
-			L.setFieldV(obj, key, val)
-			regArr = reg.array
-			cf = L.currentFrame
+			regArr, cf = opSetTableSlowV(L, obj, key, val)
 
 		case OP_SETTABLEKS:
 			A := int(inst>>18) & 0xff
@@ -372,10 +273,9 @@ func mainLoop(L *LState, baseSp int) {
 			} else {
 				val = regArr[lbase+C]
 			}
-			isConst := (B & opBitRk) != 0
-			if obj.isTable() {
+			if obj.isTable() && (B&opBitRk) != 0 {
 				tb := obj.table()
-				if isConst && !val.isNil() {
+				if !val.isNil() {
 					icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
 					ic := &L.ic[icIdx]
 					if ic.tbID == tb.icID && ic.ver == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) {
@@ -383,68 +283,29 @@ func mainLoop(L *LState, baseSp int) {
 						continue
 					}
 				}
-				var key string
-				var h uint32
-				if isConst {
-					kidx := B & ^opBitRk
-					key = proto.stringConstants[kidx]
-					h = proto.strConstHashes[kidx]
-				} else {
-					key = regArr[lbase+B].str()
-					h = hashString(key)
-				}
-				if tb.Metatable == LNil {
-					slot, existed := tb.rawSetStringHashV(key, h, val)
-					if isConst && existed && tb.icID != 0 && proto.icID != 0 {
-						if L.ic == &emptyFieldIC {
-							L.ic = new([fieldICSize]fieldIC)
-						}
-						icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
-						ic := &L.ic[icIdx]
-						ic.tbID = tb.icID
-						ic.protoID = proto.icID
-						ic.pc = uint32(pc)
-						ic.ver = tb.ver
-						ic.slot = slot
+				kidx := B & ^opBitRk
+				key := proto.stringConstants[kidx]
+				h := proto.strConstHashes[kidx]
+				noNewIndex := tb.Metatable == LNil
+				if !noNewIndex {
+					if mt, ok := tb.Metatable.(*LTable); ok && (mt.nomm&mmNewIndex) != 0 {
+						noNewIndex = true
 					}
-					continue
 				}
-				if mt, ok := tb.Metatable.(*LTable); ok && (mt.nomm&mmNewIndex) != 0 {
+				if noNewIndex {
 					slot, existed := tb.rawSetStringHashV(key, h, val)
-					if isConst && existed && tb.icID != 0 && proto.icID != 0 {
-						if L.ic == &emptyFieldIC {
-							L.ic = new([fieldICSize]fieldIC)
-						}
+					if existed && tb.icID != 0 && proto.icID != 0 {
 						icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
-						ic := &L.ic[icIdx]
-						ic.tbID = tb.icID
-						ic.protoID = proto.icID
-						ic.pc = uint32(pc)
-						ic.ver = tb.ver
-						ic.slot = slot
+						L.storeFieldIC(icIdx, tb.icID, proto.icID, uint32(pc), tb.ver, slot)
 					}
 					continue
 				}
 				cf.Pc = pc
-				L.setFieldStringHashV(obj, key, h, val)
-				regArr = reg.array
-				cf = L.currentFrame
+				regArr, cf = opSetFieldStringSlowV(L, obj, key, h, val)
 				continue
 			}
-			var key string
-			var h uint32
-			if isConst {
-				kidx := B & ^opBitRk
-				key = proto.stringConstants[kidx]
-				h = proto.strConstHashes[kidx]
-			} else {
-				key = regArr[lbase+B].str()
-				h = hashString(key)
-			}
 			cf.Pc = pc
-			L.setFieldStringHashV(obj, key, h, val)
-			regArr = reg.array
-			cf = L.currentFrame
+			regArr, cf = opSetTableKSSlowV(L, proto, lbase, obj, B, val)
 
 		case OP_NEWTABLE:
 			A := int(inst>>18) & 0xff
@@ -457,132 +318,51 @@ func mainLoop(L *LState, baseSp int) {
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
 			selfobj := regArr[lbase+B]
-			isConst := (C & opBitRk) != 0
-			if selfobj.isTable() {
+			if selfobj.isTable() && (C&opBitRk) != 0 {
 				tb := selfobj.table()
-				if isConst {
-					regArr[lbase+A+1] = selfobj
-					icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
-					ic := &L.ic[icIdx]
-					if ic.tbID == tb.icID && ic.ver == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) {
-						regArr[lbase+A] = tb.strNodes[ic.slot].val
-						continue
-					}
-					kidx := C & ^opBitRk
-					key := proto.stringConstants[kidx]
-					h := proto.strConstHashes[kidx]
-					if tb.strCount > 0 {
-						v, slot, hit := tb.rawGetStringHashIC(key, h)
-						if hit {
-							if tb.icID != 0 && proto.icID != 0 {
-								if L.ic == &emptyFieldIC {
-									L.ic = new([fieldICSize]fieldIC)
-									ic = &L.ic[icIdx]
-								}
-								ic.tbID = tb.icID
-								ic.protoID = proto.icID
-								ic.pc = uint32(pc)
-								ic.ver = tb.ver
-								ic.slot = slot
-							}
-							regArr[lbase+A] = v
-							continue
-						}
-					}
-					if tb.Metatable == LNil {
-						setSlotNil(&regArr[lbase+A])
-						continue
-					}
-					if mt, ok := tb.Metatable.(*LTable); ok {
-						mi := mt.fastMetaV(mmIndex, "__index", mmHashIndex)
-						if mi.isNil() {
-							setSlotNil(&regArr[lbase+A])
-							continue
-						}
-						if mi.isTable() {
-							if mv := mi.table().rawGetStringHashV(key, h); !mv.isNil() {
-								regArr[lbase+A] = mv
-								continue
-							}
-						}
-					}
-					cf.Pc = pc
-					v := L.getFieldStringHashV(selfobj, key, h)
-					regArr = reg.array
-					cf = L.currentFrame
-					regArr[lbase+A] = v
+				regArr[lbase+A+1] = selfobj
+				icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
+				ic := &L.ic[icIdx]
+				if ic.tbID == tb.icID && ic.ver == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) {
+					regArr[lbase+A] = tb.strNodes[ic.slot].val
 					continue
 				}
-				// Read key from register C BEFORE overwriting A+1 (C can equal A+1 when >256 constants).
-				keyVal := regArr[lbase+C]
-				regArr[lbase+A+1] = selfobj
-				if keyVal.isString() {
-					key := keyVal.str()
-					h := hashString(key)
-					if tb.strCount > 0 {
-						v := tb.rawGetStringHashV(key, h)
-						if !v.isNil() {
-							regArr[lbase+A] = v
-							continue
-						}
-					}
-					if tb.Metatable == LNil {
-						setSlotNil(&regArr[lbase+A])
-						continue
-					}
-					if mt, ok := tb.Metatable.(*LTable); ok {
-						mi := mt.fastMetaV(mmIndex, "__index", mmHashIndex)
-						if mi.isNil() {
-							setSlotNil(&regArr[lbase+A])
-							continue
-						}
-						if mi.isTable() {
-							if mv := mi.table().rawGetStringHashV(key, h); !mv.isNil() {
-								regArr[lbase+A] = mv
-								continue
-							}
-						}
-					}
-					cf.Pc = pc
-					v := L.getFieldStringHashV(selfobj, key, h)
-					regArr = reg.array
-					cf = L.currentFrame
-					regArr[lbase+A] = v
-					continue
-				}
-				cf.Pc = pc
-				v := L.getFieldV(selfobj, keyVal)
-				regArr = reg.array
-				cf = L.currentFrame
-				regArr[lbase+A] = v
-				continue
-			}
-			if isConst {
-				regArr[lbase+A+1] = selfobj
 				kidx := C & ^opBitRk
 				key := proto.stringConstants[kidx]
 				h := proto.strConstHashes[kidx]
+				if tb.strCount > 0 {
+					v, slot, hit := tb.rawGetStringHashIC(key, h)
+					if hit {
+						if tb.icID != 0 && proto.icID != 0 {
+							L.storeFieldIC(icIdx, tb.icID, proto.icID, uint32(pc), tb.ver, slot)
+						}
+						regArr[lbase+A] = v
+						continue
+					}
+				}
+				if tb.Metatable == LNil {
+					setSlotNil(&regArr[lbase+A])
+					continue
+				}
+				if mt, ok := tb.Metatable.(*LTable); ok {
+					mi := mt.fastMetaV(mmIndex, "__index", mmHashIndex)
+					if mi.isNil() {
+						setSlotNil(&regArr[lbase+A])
+						continue
+					}
+					if mi.isTable() {
+						if mv := mi.table().rawGetStringHashV(key, h); !mv.isNil() {
+							regArr[lbase+A] = mv
+							continue
+						}
+					}
+				}
 				cf.Pc = pc
-				v := L.getFieldStringHashV(selfobj, key, h)
-				regArr = reg.array
-				cf = L.currentFrame
-				regArr[lbase+A] = v
+				regArr, cf = opGetFieldStringSlowV(L, lbase+A, selfobj, key, h)
 				continue
 			}
-			keyVal := regArr[lbase+C]
-			regArr[lbase+A+1] = selfobj
 			cf.Pc = pc
-			var v tvalue
-			if keyVal.isString() {
-				key := keyVal.str()
-				h := hashString(key)
-				v = L.getFieldStringHashV(selfobj, key, h)
-			} else {
-				v = L.getFieldV(selfobj, keyVal)
-			}
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opSelfSlowV(L, proto, lbase, A, selfobj, C)
 
 		case OP_ADD:
 			A := int(inst>>18) & 0xff
@@ -604,10 +384,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_ADD, lhs, rhs)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_ADD, lhs, rhs)
 
 		case OP_SUB:
 			A := int(inst>>18) & 0xff
@@ -629,10 +406,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_SUB, lhs, rhs)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_SUB, lhs, rhs)
 
 		case OP_MUL:
 			A := int(inst>>18) & 0xff
@@ -654,10 +428,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_MUL, lhs, rhs)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_MUL, lhs, rhs)
 
 		case OP_DIV:
 			A := int(inst>>18) & 0xff
@@ -679,10 +450,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_DIV, lhs, rhs)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_DIV, lhs, rhs)
 
 		case OP_MOD:
 			A := int(inst>>18) & 0xff
@@ -704,10 +472,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_MOD, lhs, rhs)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_MOD, lhs, rhs)
 
 		case OP_POW:
 			A := int(inst>>18) & 0xff
@@ -729,10 +494,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_POW, lhs, rhs)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_POW, lhs, rhs)
 
 		case OP_UNM:
 			A := int(inst>>18) & 0xff
@@ -748,10 +510,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := opUnmSlowV(L, unaryv)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opUnmStoreSlowV(L, lbase+A, unaryv)
 
 		case OP_NOT:
 			A := int(inst>>18) & 0xff
@@ -783,34 +542,20 @@ func mainLoop(L *LState, baseSp int) {
 				}
 			}
 			cf.Pc = pc
-			v := opLenSlowV(L, lv)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opLenStoreSlowV(L, lbase+A, lv)
 
 		case OP_CONCAT:
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
 			cf.Pc = pc
-			v := stringConcatV(L, C-B+1, lbase+C)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opConcatSlowV(L, lbase+A, C-B+1, lbase+C)
 
 		case OP_JMP:
 			sbx := int(inst&0x3ffff) - opMaxArgSbx
 			pc += sbx
 			if sbx < 0 && L.ctx != nil {
-				ctxTicks--
-				if ctxTicks == 0 {
-					ctxTicks = ctxCheckInterval
-					if L.ctx.Err() != nil {
-						cf.Pc = pc
-						L.RaiseError(L.ctx.Err().Error())
-						return
-					}
-				}
+				goto tickCtx
 			}
 
 		case OP_EQ:
@@ -835,9 +580,7 @@ func mainLoop(L *LState, baseSp int) {
 				}
 			} else if lhs.isExternal() || rhs.isExternal() {
 				cf.Pc = pc
-				ret = equalsV(L, lhs, rhs, false)
-				regArr = reg.array
-				cf = L.currentFrame
+				ret, regArr, cf = opEqSlowV(L, lhs, rhs)
 			} else if lhs.ptr == rhs.ptr && lhs.bits == rhs.bits {
 				ret = true
 			} else if lhs.ptr != nil && rhs.ptr != nil && lhs.bits == rhs.bits {
@@ -846,9 +589,7 @@ func mainLoop(L *LState, baseSp int) {
 					ret = lhs.str() == rhs.str()
 				case uint64(LTTable), uint64(LTUserData):
 					cf.Pc = pc
-					ret = equalsV(L, lhs, rhs, false)
-					regArr = reg.array
-					cf = L.currentFrame
+					ret, regArr, cf = opEqSlowV(L, lhs, rhs)
 				case uint64(LTChannel):
 					ret = lhs.channel() == rhs.channel()
 				}
@@ -859,15 +600,7 @@ func mainLoop(L *LState, baseSp int) {
 				sbx := int(jmpInst&0x3ffff) - opMaxArgSbx
 				pc += sbx + 1
 				if sbx < 0 && L.ctx != nil {
-					ctxTicks--
-					if ctxTicks == 0 {
-						ctxTicks = ctxCheckInterval
-						if L.ctx.Err() != nil {
-							cf.Pc = pc
-							L.RaiseError(L.ctx.Err().Error())
-							return
-						}
-					}
+					goto tickCtx
 				}
 			}
 
@@ -887,25 +620,13 @@ func mainLoop(L *LState, baseSp int) {
 				rhs = regArr[lbase+C]
 			}
 			var ret bool
-			if lhs.isNumber() {
-				if rhs.isNumber() {
-					ret = lhs.number() < rhs.number()
-				} else {
-					cf.Pc = pc
-					L.RaiseError("attempt to compare %v with %v", lhs.Type().String(), rhs.Type().String())
-				}
-			} else if lhs.isString() {
-				if rhs.isString() {
-					ret = lhs.str() < rhs.str()
-				} else {
-					cf.Pc = pc
-					L.RaiseError("attempt to compare %v with %v", lhs.Type().String(), rhs.Type().String())
-				}
+			if lhs.isNumber() && rhs.isNumber() {
+				ret = lhs.number() < rhs.number()
+			} else if lhs.isString() && rhs.isString() {
+				ret = lhs.str() < rhs.str()
 			} else {
 				cf.Pc = pc
-				ret = lessThanV(L, lhs, rhs)
-				regArr = reg.array
-				cf = L.currentFrame
+				ret, regArr, cf = opLtSlowV(L, lhs, rhs)
 			}
 			if ret == (A == 0) {
 				pc++
@@ -913,15 +634,7 @@ func mainLoop(L *LState, baseSp int) {
 				sbx := int(jmpInst&0x3ffff) - opMaxArgSbx
 				pc += sbx + 1
 				if sbx < 0 && L.ctx != nil {
-					ctxTicks--
-					if ctxTicks == 0 {
-						ctxTicks = ctxCheckInterval
-						if L.ctx.Err() != nil {
-							cf.Pc = pc
-							L.RaiseError(L.ctx.Err().Error())
-							return
-						}
-					}
+					goto tickCtx
 				}
 			}
 
@@ -941,25 +654,13 @@ func mainLoop(L *LState, baseSp int) {
 				rhs = regArr[lbase+C]
 			}
 			var ret bool
-			if lhs.isNumber() {
-				if rhs.isNumber() {
-					ret = lhs.number() <= rhs.number()
-				} else {
-					cf.Pc = pc
-					L.RaiseError("attempt to compare %v with %v", lhs.Type().String(), rhs.Type().String())
-				}
-			} else if lhs.isString() {
-				if rhs.isString() {
-					ret = lhs.str() <= rhs.str()
-				} else {
-					cf.Pc = pc
-					L.RaiseError("attempt to compare %v with %v", lhs.Type().String(), rhs.Type().String())
-				}
+			if lhs.isNumber() && rhs.isNumber() {
+				ret = lhs.number() <= rhs.number()
+			} else if lhs.isString() && rhs.isString() {
+				ret = lhs.str() <= rhs.str()
 			} else {
 				cf.Pc = pc
-				ret = opLeSlowV(L, lhs, rhs)
-				regArr = reg.array
-				cf = L.currentFrame
+				ret, regArr, cf = opLeCmpSlowV(L, lhs, rhs)
 			}
 			if ret == (A == 0) {
 				pc++
@@ -967,15 +668,7 @@ func mainLoop(L *LState, baseSp int) {
 				sbx := int(jmpInst&0x3ffff) - opMaxArgSbx
 				pc += sbx + 1
 				if sbx < 0 && L.ctx != nil {
-					ctxTicks--
-					if ctxTicks == 0 {
-						ctxTicks = ctxCheckInterval
-						if L.ctx.Err() != nil {
-							cf.Pc = pc
-							L.RaiseError(L.ctx.Err().Error())
-							return
-						}
-					}
+					goto tickCtx
 				}
 			}
 
@@ -988,15 +681,7 @@ func mainLoop(L *LState, baseSp int) {
 				sbx := int(jmpInst&0x3ffff) - opMaxArgSbx
 				pc += sbx + 1
 				if sbx < 0 && L.ctx != nil {
-					ctxTicks--
-					if ctxTicks == 0 {
-						ctxTicks = ctxCheckInterval
-						if L.ctx.Err() != nil {
-							cf.Pc = pc
-							L.RaiseError(L.ctx.Err().Error())
-							return
-						}
-					}
+					goto tickCtx
 				}
 			}
 
@@ -1011,15 +696,7 @@ func mainLoop(L *LState, baseSp int) {
 					sbx := int(jmpInst&0x3ffff) - opMaxArgSbx
 					pc += sbx + 1
 					if sbx < 0 && L.ctx != nil {
-						ctxTicks--
-						if ctxTicks == 0 {
-							ctxTicks = ctxCheckInterval
-							if L.ctx.Err() != nil {
-								cf.Pc = pc
-								L.RaiseError(L.ctx.Err().Error())
-								return
-							}
-						}
+						goto tickCtx
 					}
 				}
 			} else {
@@ -1112,14 +789,7 @@ func mainLoop(L *LState, baseSp int) {
 						lbase = newLBase
 						pc = 0
 						if L.ctx != nil {
-							ctxTicks--
-							if ctxTicks == 0 {
-								ctxTicks = ctxCheckInterval
-								if L.ctx.Err() != nil {
-									L.RaiseError(L.ctx.Err().Error())
-									return
-								}
-							}
+							goto tickCtx
 						}
 						continue
 					}
@@ -1131,14 +801,7 @@ func mainLoop(L *LState, baseSp int) {
 					lbase = cf.LocalBase
 					pc = 0
 					if L.ctx != nil {
-						ctxTicks--
-						if ctxTicks == 0 {
-							ctxTicks = ctxCheckInterval
-							if L.ctx.Err() != nil {
-								L.RaiseError(L.ctx.Err().Error())
-								return
-							}
-						}
+						goto tickCtx
 					}
 					continue
 				}
@@ -1166,7 +829,6 @@ func mainLoop(L *LState, baseSp int) {
 				}
 				continue
 			}
-			// __call metamethod slow path
 			cf.Pc = pc
 			if opCallMetaV(L, lv, RA, nargs, nret) {
 				return
@@ -1238,14 +900,7 @@ func mainLoop(L *LState, baseSp int) {
 					lbase = newLBase
 					pc = 0
 					if L.ctx != nil {
-						ctxTicks--
-						if ctxTicks == 0 {
-							ctxTicks = ctxCheckInterval
-							if L.ctx.Err() != nil {
-								L.RaiseError(L.ctx.Err().Error())
-								return
-							}
-						}
+						goto tickCtx
 					}
 					continue
 				}
@@ -1330,43 +985,16 @@ func mainLoop(L *LState, baseSp int) {
 				}
 			}
 
-			nret := B - 1
-			if B == 0 {
-				nret = oldTop - RA
-			}
-			n := wantRet
-			if wantRet == MultRet {
-				n = nret
-			}
-			// Keep frame intact while copyReturnValues runs because reg.resize may raise
-			// a registry overflow error whose traceback inspects L.currentFrame.
 			cf.Pc = pc
-			copyReturnValues(L, retBase, RA, n, B)
-			regArr = reg.array
-			stack.array[popIdx].Fn = nil
-			stack.array[popIdx].Parent = nil
-			stack.sp = popIdx
-			if popIdx == 0 {
-				L.currentFrame = nil
+			var done bool
+			done, regArr, cf = opReturnSlowV(L, cf, RA, B, baseSp)
+			if done {
 				return
 			}
-			caller := &stack.array[popIdx-1]
-			L.currentFrame = caller
-			if isLast || caller.Fn.IsG {
-				return
-			}
-			callerProto := caller.Fn.Proto
-			if wantRet != MultRet {
-				callerTop := caller.LocalBase + int(callerProto.NumUsedRegisters)
-				if reg.top < callerTop {
-					reg.top = callerTop
-				}
-			}
-			cf = caller
-			proto = callerProto
+			proto = cf.Fn.Proto
 			code = proto.Code
-			lbase = caller.LocalBase
-			pc = caller.Pc
+			lbase = cf.LocalBase
+			pc = cf.Pc
 
 		case OP_FORLOOP:
 			RA := lbase + int(inst>>18)&0xff
@@ -1385,15 +1013,7 @@ func mainLoop(L *LState, baseSp int) {
 					}
 					s[3].bits = bits
 					if L.ctx != nil {
-						ctxTicks--
-						if ctxTicks == 0 {
-							ctxTicks = ctxCheckInterval
-							if L.ctx.Err() != nil {
-								cf.Pc = pc
-								L.RaiseError(L.ctx.Err().Error())
-								return
-							}
-						}
+						goto tickCtx
 					}
 				} else {
 					s[1].bits = tagNil
@@ -1403,27 +1023,17 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			if !r0.isNumber() {
-				L.RaiseError("for statement init must be a number")
-			}
-			if !r1.isNumber() {
-				L.RaiseError("for statement limit must be a number")
-			}
-			L.RaiseError("for statement step must be a number")
+			opForLoopErrorV(L, r0, r1)
 
 		case OP_FORPREP:
 			RA := lbase + int(inst>>18)&0xff
-			if regArr[RA].isNumber() {
-				if regArr[RA+2].isNumber() {
-					setSlotNumber(&regArr[RA], regArr[RA].number()-regArr[RA+2].number())
-					pc += int(inst&0x3ffff) - opMaxArgSbx
-					continue
-				}
-				cf.Pc = pc
-				L.RaiseError("for statement step must be a number")
+			if regArr[RA].isNumber() && regArr[RA+2].isNumber() {
+				setSlotNumber(&regArr[RA], regArr[RA].number()-regArr[RA+2].number())
+				pc += int(inst&0x3ffff) - opMaxArgSbx
+				continue
 			}
 			cf.Pc = pc
-			L.RaiseError("for statement init must be a number")
+			opForPrepErrorV(L, regArr[RA])
 
 		case OP_TFORLOOP:
 			A := int(inst>>18) & 0xff
@@ -1448,15 +1058,7 @@ func mainLoop(L *LState, baseSp int) {
 								jmpInst := code[pc]
 								pc += int(jmpInst&0x3ffff) - opMaxArgSbx + 1
 								if L.ctx != nil {
-									ctxTicks--
-									if ctxTicks == 0 {
-										ctxTicks = ctxCheckInterval
-										if L.ctx.Err() != nil {
-											cf.Pc = pc
-											L.RaiseError(L.ctx.Err().Error())
-											return
-										}
-									}
+									goto tickCtx
 								}
 								continue
 							}
@@ -1500,15 +1102,7 @@ func mainLoop(L *LState, baseSp int) {
 										jmpInst := code[pc]
 										pc += int(jmpInst&0x3ffff) - opMaxArgSbx + 1
 										if L.ctx != nil {
-											ctxTicks--
-											if ctxTicks == 0 {
-												ctxTicks = ctxCheckInterval
-												if L.ctx.Err() != nil {
-													cf.Pc = pc
-													L.RaiseError(L.ctx.Err().Error())
-													return
-												}
-											}
+											goto tickCtx
 										}
 										continue
 									}
@@ -1542,15 +1136,7 @@ func mainLoop(L *LState, baseSp int) {
 										jmpInst := code[pc]
 										pc += int(jmpInst&0x3ffff) - opMaxArgSbx + 1
 										if L.ctx != nil {
-											ctxTicks--
-											if ctxTicks == 0 {
-												ctxTicks = ctxCheckInterval
-												if L.ctx.Err() != nil {
-													cf.Pc = pc
-													L.RaiseError(L.ctx.Err().Error())
-													return
-												}
-											}
+											goto tickCtx
 										}
 										continue
 									}
@@ -1561,33 +1147,11 @@ func mainLoop(L *LState, baseSp int) {
 								}
 							}
 						}
-						rk, rv, sec, nextIdx, found := tb.nextCursorV(ctrl)
-						if found {
-							regArr[RA+2] = rk
-							regArr[RA+3] = rk
-							if C >= 2 {
-								regArr[RA+4] = rv
-								for j := 2; j < C; j++ {
-									setSlotNil(&regArr[RA+3+j])
-								}
-							}
-							ic.tbID = tb.icID
-							ic.ver = tb.ver
-							ic.regIdx = RA
-							ic.sec = sec
-							ic.idx = nextIdx
+						if opTForLoopPairsMissV(regArr, tb, ctrl, ic, RA, C) {
 							jmpInst := code[pc]
 							pc += int(jmpInst&0x3ffff) - opMaxArgSbx + 1
 							if L.ctx != nil {
-								ctxTicks--
-								if ctxTicks == 0 {
-									ctxTicks = ctxCheckInterval
-									if L.ctx.Err() != nil {
-										cf.Pc = pc
-										L.RaiseError(L.ctx.Err().Error())
-										return
-									}
-								}
+								goto tickCtx
 							}
 							continue
 						}
@@ -1597,66 +1161,27 @@ func mainLoop(L *LState, baseSp int) {
 				}
 			}
 			cf.Pc = pc
-			regArr[RA+5] = regArr[RA+2]
-			regArr[RA+4] = regArr[RA+1]
-			regArr[RA+3] = regArr[RA]
-			oldTop := reg.top
-			reg.top = RA + 6
-			for i := RA + 6; i < oldTop; i++ {
-				setSlotNil(&regArr[i])
-			}
-			L.callR(2, C, RA+3)
-			regArr = reg.array
-			cf = L.currentFrame
-			if value := regArr[RA+3]; !value.isNil() {
-				regArr[RA+2] = value
+			var jumped bool
+			jumped, regArr, cf = opTForLoopCallSlowV(L, proto, lbase, RA, C)
+			if jumped {
 				jmpInst := code[pc]
-				pc += int(jmpInst&0x3ffff) - opMaxArgSbx
+				pc += int(jmpInst&0x3ffff) - opMaxArgSbx + 1
 				if L.ctx != nil {
-					ctxTicks--
-					if ctxTicks == 0 {
-						ctxTicks = ctxCheckInterval
-						if L.ctx.Err() != nil {
-							cf.Pc = pc
-							L.RaiseError(L.ctx.Err().Error())
-							return
-						}
-					}
+					goto tickCtx
 				}
+				continue
 			}
 			pc++
-			frameTop := lbase + int(proto.NumUsedRegisters)
-			if reg.top < frameTop {
-				reg.top = frameTop
-			}
 
 		case OP_SETLIST:
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
 			C := int(inst>>9) & 0x1ff
-			RA := lbase + A
 			if C == 0 {
 				C = int(code[pc])
 				pc++
 			}
-			offset := (C - 1) * FieldsPerFlush
-			table := regArr[RA].table()
-			nelem := B
-			if B == 0 {
-				nelem = reg.top - RA - 1
-			}
-			for i := 1; i <= nelem; i++ {
-				table.rawSetIntV(offset+i, regArr[RA+i])
-			}
-			if B == 0 {
-				frameTop := lbase + int(proto.NumUsedRegisters)
-				if reg.top > frameTop {
-					for i := frameTop; i < reg.top; i++ {
-						setSlotNil(&regArr[i])
-					}
-				}
-				reg.top = frameTop
-			}
+			opSetListSlowV(reg, regArr, proto, lbase, lbase+A, B, C)
 
 		case OP_CLOSE:
 			if L.uvcache != nil {
@@ -1666,51 +1191,13 @@ func mainLoop(L *LState, baseSp int) {
 		case OP_CLOSURE:
 			A := int(inst>>18) & 0xff
 			Bx := int(inst & 0x3ffff)
-			subProto := proto.FunctionPrototypes[Bx]
-			nup := int(subProto.NumUpvalues)
-			closure := newLFunctionL(subProto, cf.Fn.Env, nup)
-			regArr[lbase+A] = valFunction(closure)
-			for i := 0; i < nup; i++ {
-				uinst := code[pc]
-				pc++
-				B := int(uinst & 0x1ff)
-				switch int(uinst >> 26) {
-				case OP_MOVE:
-					closure.Upvalues[i] = L.findUpvalue(lbase + B)
-				case OP_GETUPVAL:
-					closure.Upvalues[i] = cf.Fn.Upvalues[B]
-				}
-			}
+			pc = opClosureSlowV(L, cf, proto, code, regArr, lbase, A, Bx, pc)
 
 		case OP_VARARG:
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
-			RA := lbase + A
-			nparams := int(proto.NumParameters)
-			nvarargs := cf.NArgs - nparams
-			if nvarargs < 0 {
-				nvarargs = 0
-			}
-			if B == 0 {
-				reg.CopyRange(RA, cf.Base+nparams+1, cf.LocalBase, nvarargs)
-				regArr = reg.array
-			} else {
-				nwant := B - 1
-				if RA+nwant > cap(regArr) {
-					reg.resize(RA + nwant)
-					regArr = reg.array
-				}
-				srcBase := cf.Base + nparams + 1
-				limit := cf.LocalBase
-				for i := 0; i < nwant; i++ {
-					srcIdx := srcBase + i
-					if srcIdx < limit {
-						regArr[RA+i] = regArr[srcIdx]
-					} else {
-						setSlotNil(&regArr[RA+i])
-					}
-				}
-			}
+			cf.Pc = pc
+			regArr = opVarArgSlowV(reg, cf, proto, lbase+A, B)
 
 		case OP_NOP:
 
@@ -1725,10 +1212,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_ADD, lhs, rhs)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_ADD, lhs, rhs)
 
 		case OP_ADDVN:
 			A := int(inst>>18) & 0xff
@@ -1740,10 +1224,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_ADD, lhs, proto.kvals[C])
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_ADD, lhs, proto.kvals[C])
 
 		case OP_SUBVV:
 			A := int(inst>>18) & 0xff
@@ -1756,10 +1237,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_SUB, lhs, rhs)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_SUB, lhs, rhs)
 
 		case OP_SUBVN:
 			A := int(inst>>18) & 0xff
@@ -1771,10 +1249,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_SUB, lhs, proto.kvals[C])
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_SUB, lhs, proto.kvals[C])
 
 		case OP_MULVV:
 			A := int(inst>>18) & 0xff
@@ -1787,10 +1262,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_MUL, lhs, rhs)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_MUL, lhs, rhs)
 
 		case OP_MULVN:
 			A := int(inst>>18) & 0xff
@@ -1802,10 +1274,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_MUL, lhs, proto.kvals[C])
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_MUL, lhs, proto.kvals[C])
 
 		case OP_DIVVV:
 			A := int(inst>>18) & 0xff
@@ -1818,10 +1287,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_DIV, lhs, rhs)
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_DIV, lhs, rhs)
 
 		case OP_DIVVN:
 			A := int(inst>>18) & 0xff
@@ -1833,10 +1299,7 @@ func mainLoop(L *LState, baseSp int) {
 				continue
 			}
 			cf.Pc = pc
-			v := objectArithV(L, OP_DIV, lhs, proto.kvals[C])
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opArithSlowV(L, lbase+A, OP_DIV, lhs, proto.kvals[C])
 
 		case OP_LTVN:
 			A := int(inst>>18) & 0xff
@@ -1848,9 +1311,7 @@ func mainLoop(L *LState, baseSp int) {
 				ret = lhs.number() < proto.numConstants[C]
 			} else {
 				cf.Pc = pc
-				ret = lessThanV(L, lhs, proto.kvals[C])
-				regArr = reg.array
-				cf = L.currentFrame
+				ret, regArr, cf = opLtSlowV(L, lhs, proto.kvals[C])
 			}
 			if ret == (A == 0) {
 				pc++
@@ -1858,15 +1319,7 @@ func mainLoop(L *LState, baseSp int) {
 				sbx := int(jmpInst&0x3ffff) - opMaxArgSbx
 				pc += sbx + 1
 				if sbx < 0 && L.ctx != nil {
-					ctxTicks--
-					if ctxTicks == 0 {
-						ctxTicks = ctxCheckInterval
-						if L.ctx.Err() != nil {
-							cf.Pc = pc
-							L.RaiseError(L.ctx.Err().Error())
-							return
-						}
-					}
+					goto tickCtx
 				}
 			}
 
@@ -1880,9 +1333,7 @@ func mainLoop(L *LState, baseSp int) {
 				ret = lhs.number() <= proto.numConstants[C]
 			} else {
 				cf.Pc = pc
-				ret = opLeSlowV(L, lhs, proto.kvals[C])
-				regArr = reg.array
-				cf = L.currentFrame
+				ret, regArr, cf = opLeCmpSlowV(L, lhs, proto.kvals[C])
 			}
 			if ret == (A == 0) {
 				pc++
@@ -1890,15 +1341,7 @@ func mainLoop(L *LState, baseSp int) {
 				sbx := int(jmpInst&0x3ffff) - opMaxArgSbx
 				pc += sbx + 1
 				if sbx < 0 && L.ctx != nil {
-					ctxTicks--
-					if ctxTicks == 0 {
-						ctxTicks = ctxCheckInterval
-						if L.ctx.Err() != nil {
-							cf.Pc = pc
-							L.RaiseError(L.ctx.Err().Error())
-							return
-						}
-					}
+					goto tickCtx
 				}
 			}
 
@@ -1922,10 +1365,7 @@ func mainLoop(L *LState, baseSp int) {
 				}
 			}
 			cf.Pc = pc
-			v := L.getFieldV(obj, valNumber(LNumber(C)))
-			regArr = reg.array
-			cf = L.currentFrame
-			regArr[lbase+A] = v
+			regArr, cf = opGetTableSlowV(L, lbase+A, obj, valNumber(LNumber(C)))
 
 		case OP_SETTABLEI:
 			A := int(inst>>18) & 0xff
@@ -1951,611 +1391,17 @@ func mainLoop(L *LState, baseSp int) {
 				}
 			}
 			cf.Pc = pc
-			L.setFieldV(obj, valNumber(LNumber(B)), val)
-			regArr = reg.array
-			cf = L.currentFrame
+			regArr, cf = opSetFieldSlowV(L, obj, valNumber(LNumber(B)), val)
 		}
-	}
-}
+		continue
 
-//go:noinline
-func opUnmSlowV(L *LState, unaryv tvalue) tvalue {
-	op := L.metaOp1FastV(unaryv, 0, "__unm", mmHashUnm)
-	if op.isFunction() {
-		L.reg.PushV(op)
-		L.reg.PushV(unaryv)
-		L.Call(1, 1)
-		return L.reg.PopV()
-	}
-	if unaryv.isString() {
-		if num, err := parseNumber(unaryv.str()); err == nil {
-			return valNumberSafe(-num)
-		}
-	}
-	L.RaiseError("__unm undefined")
-	return valNil
-}
-
-//go:noinline
-func opLenSlowV(L *LState, lv tvalue) tvalue {
-	op := L.metaOp1FastV(lv, mmLen, "__len", mmHashLen)
-	if op.isFunction() {
-		L.reg.PushV(op)
-		L.reg.PushV(lv)
-		L.Call(1, 1)
-		return L.reg.PopV()
-	}
-	if lv.isTable() {
-		return valNumber(LNumber(lv.table().Len()))
-	}
-	L.RaiseError("__len undefined")
-	return valNil
-}
-
-//go:noinline
-func opLeSlowV(L *LState, lhs, rhs tvalue) bool {
-	if lhs.Type() != rhs.Type() {
-		L.RaiseError("attempt to compare %v with %v", lhs.Type().String(), rhs.Type().String())
-	}
-	switch objectRationalV(L, lhs, rhs, "__le") {
-	case 1:
-		return true
-	case 0:
-		return false
-	default:
-		return !objectRationalWithErrorV(L, rhs, lhs, "__lt")
-	}
-}
-
-//go:noinline
-func opCallMetaV(L *LState, lv tvalue, RA, nargs, nret int) bool {
-	if L.ctx != nil && L.ctx.Err() != nil {
-		L.RaiseError(L.ctx.Err().Error())
-		return true
-	}
-	callable, meta := L.metaCallV(lv)
-	caller := L.currentFrame
-	L.pushCallFrameV(callFrame{
-		Fn:         callable,
-		Pc:         0,
-		Base:       RA,
-		LocalBase:  RA + 1,
-		ReturnBase: RA,
-		NArgs:      nargs,
-		NRet:       nret,
-		Parent:     caller,
-		TailCall:   0,
-	}, lv, meta)
-	if callable.IsG {
-		if callGFunction(L, false) {
-			return true
-		}
-		if nret != MultRet {
-			cur := L.currentFrame
-			callerTop := cur.LocalBase + int(cur.Fn.Proto.NumUsedRegisters)
-			if L.reg.top < callerTop {
-				L.reg.top = callerTop
+	tickCtx:
+		ctxTicks--
+		if ctxTicks == 0 {
+			ctxTicks = ctxCheckInterval
+			if checkCtxSlow(L, cf, pc) {
+				return
 			}
 		}
 	}
-	return false
-}
-
-//go:noinline
-func opTailCallSlowV(L *LState, cf *callFrame, lv tvalue, RA, nargs, baseSp int) bool {
-	if L.ctx != nil && L.ctx.Err() != nil {
-		L.RaiseError(L.ctx.Err().Error())
-		return true
-	}
-	var callable *LFunction
-	var meta bool
-	if lv.isFunction() {
-		callable = lv.function()
-		meta = false
-		if callable.IsG && callable.ffid != 0 && !(L.Parent != nil && L.stack.sp == 1) {
-			wantRet := cf.NRet
-			if wantRet == 1 || wantRet == 0 {
-				reg := L.reg
-				regArr := reg.array
-				if execFastFunc(L, callable, reg, regArr, RA, nargs, wantRet) {
-					retBase := cf.ReturnBase
-					oldTop := reg.top
-					popIdx := L.stack.sp - 1
-					L.stack.array[popIdx].Fn = nil
-					L.stack.array[popIdx].Parent = nil
-					L.stack.sp = popIdx
-					isLast := popIdx == baseSp || popIdx == 0
-					if wantRet == 1 {
-						regArr[retBase] = regArr[RA]
-						for i := retBase + 1; i < oldTop; i++ {
-							setSlotNil(&regArr[i])
-						}
-					} else {
-						for i := retBase; i < oldTop; i++ {
-							setSlotNil(&regArr[i])
-						}
-					}
-					if !isLast {
-						caller := &L.stack.array[popIdx-1]
-						if !caller.Fn.IsG {
-							reg.top = caller.LocalBase + int(caller.Fn.Proto.NumUsedRegisters)
-							L.currentFrame = caller
-							return false
-						}
-					}
-					reg.top = retBase + wantRet
-					if popIdx == 0 {
-						L.currentFrame = nil
-					} else {
-						L.currentFrame = &L.stack.array[popIdx-1]
-					}
-					return true
-				}
-			}
-		}
-	} else {
-		callable, meta = L.metaCallV(lv)
-	}
-	if callable == nil {
-		L.RaiseError("attempt to call a non-function object")
-	}
-	if callable.IsG {
-		luaIdx := cf.Idx
-		wantRet := cf.NRet
-		L.pushCallFrameV(callFrame{
-			Fn:         callable,
-			Pc:         0,
-			Base:       RA,
-			LocalBase:  RA + 1,
-			ReturnBase: cf.ReturnBase,
-			NArgs:      nargs,
-			NRet:       wantRet,
-			Parent:     cf,
-			TailCall:   0,
-		}, lv, meta)
-		if callGFunction(L, true) {
-			return true
-		}
-		if L.currentFrame == nil || L.currentFrame.Fn.IsG || luaIdx == baseSp {
-			return true
-		}
-		caller := L.currentFrame
-		if wantRet != MultRet {
-			callerTop := caller.LocalBase + int(caller.Fn.Proto.NumUsedRegisters)
-			if L.reg.top < callerTop {
-				L.reg.top = callerTop
-			}
-		}
-		return false
-	}
-	base := cf.Base
-	cf.Fn = callable
-	cf.Pc = 0
-	cf.Base = RA
-	cf.LocalBase = RA + 1
-	cf.NArgs = nargs
-	cf.TailCall++
-	oldLBase := cf.LocalBase
-	if meta {
-		cf.NArgs++
-		L.reg.InsertV(lv, cf.LocalBase)
-	}
-	L.initCallFrame(cf)
-	L.reg.CopyRange(base, RA, -1, L.reg.Top()-RA)
-	cf.Base = base
-	cf.LocalBase = base + (cf.LocalBase - oldLBase + 1)
-	return false
-}
-
-//go:noinline
-func opReturnCoroutine(L *LState, cf *callFrame, RA, B int) {
-	nret := B - 1
-	if B == 0 {
-		nret = L.reg.top - RA
-	}
-	n := cf.NRet
-	if cf.NRet == MultRet {
-		n = nret
-	}
-	copyReturnValues(L, L.reg.top, RA, n, B)
-	switchToParentThread(L, n, false, true)
-}
-
-func copyReturnValues(L *LState, regv, start, n, b int) {
-	if b == 1 {
-		L.reg.FillNil(regv, n)
-	} else {
-		limit := -1
-		if b > 1 {
-			limit = start + b - 1
-		}
-		L.reg.CopyRange(regv, start, limit, n)
-		if b > 1 && n > (b-1) {
-			L.reg.FillNil(regv+b-1, n-(b-1))
-		}
-	}
-}
-
-func (ls *LState) adjustResumeTop() {
-	cf := ls.currentFrame
-	if cf == nil || cf.Fn.IsG || cf.Pc <= 0 {
-		return
-	}
-	inst := cf.Fn.Proto.Code[cf.Pc-1]
-	if opGetOpCode(inst) == OP_CALL {
-		c := opGetArgC(inst)
-		if c != 0 {
-			nwant := c - 1
-			retEnd := cf.LocalBase + opGetArgA(inst) + nwant
-			frameTop := cf.LocalBase + int(cf.Fn.Proto.NumUsedRegisters)
-			reg := ls.reg
-			if frameTop > cap(reg.array) {
-				reg.resize(frameTop)
-			}
-			oldTop := reg.top
-			if retEnd < oldTop {
-				arr := reg.array
-				for i := retEnd; i < oldTop; i++ {
-					setSlotNil(&arr[i])
-				}
-			}
-			reg.top = frameTop
-		}
-	}
-}
-
-func switchToParentThread(L *LState, nargs int, haserror bool, kill bool) {
-	parent := L.Parent
-	if parent == nil {
-		L.RaiseError("can not yield from outside of a coroutine")
-	}
-	if !kill && L.cCallDepth > 0 {
-		L.RaiseError("attempt to yield across metamethod/C-call boundary")
-	}
-	L.G.CurrentThread = parent
-	L.Parent = nil
-	offset := L.currentFrame.LocalBase - L.currentFrame.Base
-	completed := false
-	defer func() {
-		popped := L.stack.Pop()
-		popped.Fn = nil
-		popped.Parent = nil
-		L.currentFrame = L.stack.Last()
-		if kill || !completed {
-			L.closeUpvalues(0)
-			if !completed {
-				L.stack.SetSp(0)
-				L.currentFrame = nil
-			}
-			L.SetTop(0)
-			L.kill()
-		} else {
-			L.reg.SetTop(L.reg.Top() - offset) // remove 'yield' function
-		}
-	}()
-	if !L.wrapped {
-		if haserror {
-			parent.reg.PushV(valFalse)
-		} else {
-			parent.reg.PushV(valTrue)
-		}
-	}
-	L.XMoveTo(parent, nargs)
-	completed = true
-}
-
-func callGFunction(L *LState, tailcall bool) bool {
-	frame := L.currentFrame
-	gfnret := frame.Fn.GFunction(L)
-	if L.ctx != nil && L.ctx.Err() != nil {
-		L.RaiseError(L.ctx.Err().Error())
-		return true
-	}
-
-	if gfnret < 0 {
-		switchToParentThread(L, L.GetTop(), false, false)
-		return true
-	}
-
-	if tailcall {
-		L.currentFrame = L.RemoveCallerFrame()
-		frame = L.currentFrame
-	}
-
-	wantret := frame.NRet
-	if wantret == MultRet {
-		wantret = gfnret
-	}
-
-	if L.Parent != nil && L.stack.sp == 1 {
-		switchToParentThread(L, wantret, false, true)
-		return true
-	}
-
-	reg := L.reg
-	retBase := frame.ReturnBase
-	if wantret == 1 && gfnret >= 1 {
-		oldtop := reg.top
-		arr := reg.array
-		arr[retBase] = arr[oldtop-gfnret]
-		reg.top = retBase + 1
-		for i := reg.top; i < oldtop; i++ {
-			setSlotNil(&arr[i])
-		}
-	} else if wantret == 0 {
-		oldtop := reg.top
-		arr := reg.array
-		reg.top = retBase
-		for i := retBase; i < oldtop; i++ {
-			setSlotNil(&arr[i])
-		}
-	} else {
-		reg.CopyRange(retBase, reg.top-gfnret, -1, wantret)
-	}
-	popped := L.stack.Pop()
-	popped.Fn = nil
-	popped.Parent = nil
-	L.currentFrame = L.stack.Last()
-	return false
-}
-
-func threadRun(L *LState) {
-	threadRunWithSetup(L, nil)
-}
-
-func threadRunWithSetup(L *LState, setup func()) {
-	if L.stack.IsEmpty() {
-		return
-	}
-
-	defer func() {
-		if rcv := recover(); rcv != nil {
-			var lv LValue
-			if v, ok := rcv.(*ApiError); ok {
-				lv = v.Object
-			} else {
-				lv = LString(fmt.Sprint(rcv))
-			}
-			if parent := L.Parent; parent != nil {
-				if L.wrapped {
-					L.G.CurrentThread = parent
-					L.Parent = nil
-					L.closeUpvalues(0)
-					L.SetTop(0)
-					L.kill()
-					parent.Push(lv)
-					parent.Panic(parent)
-				} else {
-					L.closeUpvalues(0)
-					L.SetTop(0)
-					L.Push(lv)
-					switchToParentThread(L, 1, true, true)
-				}
-			} else {
-				panic(rcv)
-			}
-		}
-	}()
-	if setup != nil {
-		setup()
-	}
-	mainLoop(L, -1)
-}
-
-func luaModulo(lhs, rhs LNumber) LNumber {
-	flhs := float64(lhs)
-	frhs := float64(rhs)
-	v := math.Mod(flhs, frhs)
-	if frhs > 0 && v < 0 || frhs < 0 && v > 0 {
-		v += frhs
-	}
-	if v == 0 {
-		return 0
-	}
-	return LNumber(v)
-}
-
-func numberArith(L *LState, opcode int, lhs, rhs LNumber) LNumber {
-	switch opcode {
-	case OP_ADD:
-		return lhs + rhs
-	case OP_SUB:
-		return lhs - rhs
-	case OP_MUL:
-		return lhs * rhs
-	case OP_DIV:
-		return lhs / rhs
-	case OP_MOD:
-		return luaModulo(lhs, rhs)
-	case OP_POW:
-		flhs := float64(lhs)
-		frhs := float64(rhs)
-		return LNumber(math.Pow(flhs, frhs))
-	}
-	panic("should not reach here")
-}
-
-//go:noinline
-func objectArithV(L *LState, opcode int, lhs, rhs tvalue) tvalue {
-	var event string
-	var flag uint8
-	var h uint32
-	switch opcode {
-	case OP_ADD:
-		event, flag, h = "__add", mmAdd, mmHashAdd
-	case OP_SUB:
-		event, flag, h = "__sub", mmSub, mmHashSub
-	case OP_MUL:
-		event, h = "__mul", mmHashMul
-	case OP_DIV:
-		event, h = "__div", mmHashDiv
-	case OP_MOD:
-		event, h = "__mod", mmHashMod
-	case OP_POW:
-		event, h = "__pow", mmHashPow
-	}
-	op := L.metaOp2FastV(lhs, rhs, flag, event, h)
-	if op.isFunction() {
-		L.reg.PushV(op)
-		L.reg.PushV(lhs)
-		L.reg.PushV(rhs)
-		L.Call(2, 1)
-		return L.reg.PopV()
-	}
-	if lhs.isString() {
-		if lnum, err := parseNumber(lhs.str()); err == nil {
-			lhs = valNumberSafe(lnum)
-		}
-	}
-	if rhs.isString() {
-		if rnum, err := parseNumber(rhs.str()); err == nil {
-			rhs = valNumberSafe(rnum)
-		}
-	}
-	if lhs.isNumber() && rhs.isNumber() {
-		return valNumber(numberArith(L, opcode, lhs.number(), rhs.number()))
-	}
-	L.RaiseError(fmt.Sprintf("cannot perform %v operation between %v and %v",
-		strings.TrimLeft(event, "_"), lhs.Type().String(), rhs.Type().String()))
-
-	return valNil
-}
-
-//go:noinline
-func stringConcatV(L *LState, total, last int) tvalue {
-	rhs := L.reg.array[last]
-	total--
-	if total == 1 {
-		lhs := L.reg.array[last-1]
-		if valCanConvToString(lhs) && valCanConvToString(rhs) {
-			return valString(valAsString(lhs) + valAsString(rhs))
-		}
-	}
-	for i := last - 1; total > 0; {
-		lhs := L.reg.array[i]
-		if !(valCanConvToString(lhs) && valCanConvToString(rhs)) {
-			op := L.metaOp2FastV(lhs, rhs, 0, "__concat", mmHashConcat)
-			if op.isFunction() {
-				L.reg.PushV(op)
-				L.reg.PushV(lhs)
-				L.reg.PushV(rhs)
-				L.Call(2, 1)
-				rhs = L.reg.PopV()
-				total--
-				i--
-			} else {
-				L.RaiseError("cannot perform concat operation between %v and %v", lhs.Type().String(), rhs.Type().String())
-				return valNil
-			}
-		} else {
-			buf := make([]string, total+1)
-			buf[total] = valAsString(rhs)
-			for total > 0 {
-				lhs = L.reg.array[i]
-				if !valCanConvToString(lhs) {
-					break
-				}
-				buf[total-1] = valAsString(lhs)
-				i--
-				total--
-			}
-			rhs = valString(strings.Join(buf, ""))
-		}
-	}
-	return rhs
-}
-
-func lessThanV(L *LState, lhs, rhs tvalue) bool {
-	if lhs.isNumber() {
-		if rhs.isNumber() {
-			return lhs.number() < rhs.number()
-		}
-		L.RaiseError("attempt to compare %v with %v", lhs.Type().String(), rhs.Type().String())
-	}
-	if lhs.Type() != rhs.Type() {
-		L.RaiseError("attempt to compare %v with %v", lhs.Type().String(), rhs.Type().String())
-		return false
-	}
-	if lhs.isString() {
-		return lhs.str() < rhs.str()
-	}
-	return objectRationalWithErrorV(L, lhs, rhs, "__lt")
-}
-
-func equalsV(L *LState, lhs, rhs tvalue, raw bool) bool {
-	if lhs.isExternal() || rhs.isExternal() {
-		if lhs.isExternal() && rhs.isExternal() {
-			if (*externalBox)(lhs.ptr).v == (*externalBox)(rhs.ptr).v {
-				return true
-			}
-		}
-		if !raw && lhs.Type() == rhs.Type() && (lhs.Type() == LTTable || lhs.Type() == LTUserData) {
-			return objectRationalV(L, lhs, rhs, "__eq") == 1
-		}
-		return false
-	}
-	lt := lhs.Type()
-	if lt != rhs.Type() {
-		return false
-	}
-
-	switch lt {
-	case LTNil:
-		return true
-	case LTNumber:
-		return lhs.number() == rhs.number()
-	case LTBool:
-		return lhs.bits == rhs.bits
-	case LTString:
-		return lhs.bits == rhs.bits && (lhs.ptr == rhs.ptr || lhs.str() == rhs.str())
-	case LTUserData, LTTable:
-		if lhs.ptr == rhs.ptr {
-			return true
-		}
-		if !raw {
-			return objectRationalV(L, lhs, rhs, "__eq") == 1
-		}
-		return false
-	default:
-		return valRawEqual(lhs, rhs)
-	}
-}
-
-func objectRationalWithErrorV(L *LState, lhs, rhs tvalue, event string) bool {
-	switch objectRationalV(L, lhs, rhs, event) {
-	case 1:
-		return true
-	case 0:
-		return false
-	}
-	L.RaiseError("attempt to compare %v with %v", lhs.Type().String(), rhs.Type().String())
-	return false
-}
-
-func objectRationalV(L *LState, lhs, rhs tvalue, event string) int {
-	var flag uint8
-	var h uint32
-	switch event {
-	case "__eq":
-		flag, h = mmEq, mmHashEq
-	case "__lt":
-		h = mmHashLt
-	case "__le":
-		h = mmHashLe
-	default:
-		h = hashString(event)
-	}
-	m1 := L.metaOp1FastV(lhs, flag, event, h)
-	m2 := L.metaOp1FastV(rhs, flag, event, h)
-	if m1.isFunction() && m1.ptr == m2.ptr {
-		L.reg.PushV(m1)
-		L.reg.PushV(lhs)
-		L.reg.PushV(rhs)
-		L.Call(2, 1)
-		if L.reg.PopV().asBool() {
-			return 1
-		}
-		return 0
-	}
-	return -1
 }
