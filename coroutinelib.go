@@ -40,10 +40,14 @@ func coYield(L *LState) int {
 }
 
 func coResume(L *LState) int {
+	return coResumeAux(L, false)
+}
+
+func coResumeAux(L *LState, wrapped bool) int {
 	th := L.CheckThread(1)
-	if L.G.CurrentThread == th {
+	if L.G.CurrentThread == th || L == th {
 		msg := "can not resume a running thread"
-		if th.wrapped {
+		if wrapped {
 			L.RaiseError(msg)
 			return 0
 		}
@@ -51,9 +55,19 @@ func coResume(L *LState) int {
 		L.Push(LString(msg))
 		return 2
 	}
-	if th.Dead {
+	if L.isNormalThread(th) {
+		msg := "can not resume a normal thread"
+		if wrapped {
+			L.RaiseError(msg)
+			return 0
+		}
+		L.Push(LFalse)
+		L.Push(LString(msg))
+		return 2
+	}
+	if th.Dead || (!th.isStarted() && th.stack.IsEmpty()) {
 		msg := "can not resume a dead thread"
-		if th.wrapped {
+		if wrapped {
 			L.RaiseError(msg)
 			return 0
 		}
@@ -63,21 +77,29 @@ func coResume(L *LState) int {
 	}
 	th.Parent = L
 	L.G.CurrentThread = th
-	if !th.isStarted() {
-		cf := th.stack.Last()
-		th.currentFrame = cf
-		th.SetTop(0)
-		nargs := L.GetTop() - 1
-		L.XMoveTo(th, nargs)
-		cf.NArgs = nargs
-		th.initCallFrame(cf)
-		th.Panic = panicWithoutTraceback
-	} else {
-		nargs := L.GetTop() - 1
-		L.XMoveTo(th, nargs)
-	}
+	oldWrapped := th.wrapped
+	th.wrapped = wrapped
+	defer func() {
+		th.wrapped = oldWrapped
+	}()
+	nargs := L.GetTop() - 1
 	top := L.GetTop()
-	threadRun(th)
+	threadRunWithSetup(th, func() {
+		if !th.isStarted() {
+			cf := th.stack.Last()
+			th.currentFrame = cf
+			th.Panic = panicWithoutTraceback
+			th.SetTop(0)
+			L.XMoveTo(th, nargs)
+			top = L.GetTop()
+			cf.NArgs = nargs
+			th.initCallFrame(cf)
+		} else {
+			L.XMoveTo(th, nargs)
+			top = L.GetTop()
+			th.adjustResumeTop()
+		}
+	})
 	return L.GetTop() - top
 }
 
@@ -97,12 +119,11 @@ func coStatus(L *LState) int {
 
 func wrapaux(L *LState) int {
 	L.Insert(L.ToThread(UpvalueIndex(1)), 1)
-	return coResume(L)
+	return coResumeAux(L, true)
 }
 
 func coWrap(L *LState) int {
 	coCreate(L)
-	L.CheckThread(L.GetTop()).wrapped = true
 	v := L.Get(L.GetTop())
 	L.Pop(1)
 	L.Push(L.NewClosure(wrapaux, v))

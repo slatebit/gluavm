@@ -1,0 +1,413 @@
+package lua
+
+import (
+	"context"
+	"testing"
+)
+
+// benchLuaFunc compiles script, executes it once to define global function "run",
+// verifies it runs without error once, and returns the state and function.
+func benchLuaFunc(b *testing.B, script string, setup func(L *LState)) (*LState, *LFunction) {
+	b.Helper()
+	L := NewState()
+	if setup != nil {
+		setup(L)
+	}
+	if err := L.DoString(script); err != nil {
+		L.Close()
+		b.Fatalf("DoString failed: %v", err)
+	}
+	fn, ok := L.GetGlobal("run").(*LFunction)
+	if !ok {
+		L.Close()
+		b.Fatalf("global 'run' function not found")
+	}
+	// Warmup & correctness sanity check
+	L.Push(fn)
+	if err := L.PCall(0, 1, nil); err != nil {
+		L.Close()
+		b.Fatalf("warmup run failed: %v", err)
+	}
+	L.Pop(1)
+	return L, fn
+}
+
+func runBenchLua(b *testing.B, script string, setup func(L *LState)) {
+	L, fn := benchLuaFunc(b, script, setup)
+	defer L.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		L.Push(fn)
+		L.Call(0, 1)
+		L.Pop(1)
+	}
+}
+
+// 1. Numeric loops & arithmetic
+
+func BenchmarkVM_NumericForSum(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 10000 do
+				s = s + i
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_NumericArith(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local a, b, c = 1.5, 2.25, 3.75
+			local s = 0
+			for i = 1, 5000 do
+				local x = (a * b + c) - (-a / 2.0) + (i % 7)
+				s = s + x
+				a = a + 0.001
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_NumericForWithContext(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 10000 do
+				s = s + i
+			end
+			return s
+		end
+	`, func(L *LState) {
+		L.SetContext(context.Background())
+	})
+}
+
+// 2. Recursion & intensive function calls
+
+func BenchmarkVM_Fib20(b *testing.B) {
+	runBenchLua(b, `
+		local function fib(n)
+			if n < 2 then return n end
+			return fib(n - 1) + fib(n - 2)
+		end
+		function run()
+			return fib(20)
+		end
+	`, nil)
+}
+
+func BenchmarkVM_CallDense(b *testing.B) {
+	runBenchLua(b, `
+		local function add(a, b)
+			return a + b
+		end
+		function run()
+			local s = 0
+			for i = 1, 2000 do
+				s = add(s, i)
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_TailCall(b *testing.B) {
+	runBenchLua(b, `
+		local function countdown(n, acc)
+			if n <= 0 then return acc end
+			return countdown(n - 1, acc + n)
+		end
+		function run()
+			return countdown(1000, 0)
+		end
+	`, nil)
+}
+
+func BenchmarkVM_ClosureUpvalue(b *testing.B) {
+	runBenchLua(b, `
+		local function makeCounter()
+			local n = 0
+			return function(d)
+				n = n + d
+				return n
+			end
+		end
+		local inc = makeCounter()
+		function run()
+			local s = 0
+			for i = 1, 2000 do
+				s = inc(1)
+			end
+			return s
+		end
+	`, nil)
+}
+
+// 3. Small table field read/write & creation
+
+func BenchmarkVM_SmallTableFields(b *testing.B) {
+	runBenchLua(b, `
+		local p = { x = 1.0, y = 2.0, z = 3.0, vx = 0.5, vy = 0.25, vz = 0.125 }
+		function run()
+			for i = 1, 2000 do
+				p.x = p.x + p.vx
+				p.y = p.y + p.vy
+				p.z = p.z + p.vz
+			end
+			return p.x + p.y + p.z
+		end
+	`, nil)
+}
+
+func BenchmarkVM_TableCreatePopulate(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				local t = { x = i, y = i + 1, z = i + 2, tag = "item" }
+				s = s + t.x + t.y + t.z
+			end
+			return s
+		end
+	`, nil)
+}
+
+// 4. Array read/write
+
+func BenchmarkVM_ArrayReadWrite(b *testing.B) {
+	runBenchLua(b, `
+		local a = {}
+		for i = 1, 1000 do a[i] = i end
+		function run()
+			local s = 0
+			local n = #a
+			for i = 1, n do
+				local v = a[i]
+				a[i] = v + 1
+				s = s + v
+			end
+			return s
+		end
+	`, nil)
+}
+
+// 5. pairs / ipairs iteration
+
+func BenchmarkVM_Pairs(b *testing.B) {
+	runBenchLua(b, `
+		local t = {}
+		for i = 1, 64 do
+			t["key_" .. i] = i
+		end
+		function run()
+			local s = 0
+			for r = 1, 50 do
+				for k, v in pairs(t) do
+					s = s + v
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_IPairs(b *testing.B) {
+	runBenchLua(b, `
+		local a = {}
+		for i = 1, 1000 do a[i] = i end
+		function run()
+			local s = 0
+			for i, v in ipairs(a) do
+				s = s + v
+			end
+			return s
+		end
+	`, nil)
+}
+
+// 6. Metatable access
+
+func BenchmarkVM_MetatableIndex(b *testing.B) {
+	runBenchLua(b, `
+		local Vec = {}
+		Vec.__index = Vec
+		function Vec:dot(other)
+			return self.x * other.x + self.y * other.y
+		end
+		local v1 = setmetatable({ x = 3.0, y = 4.0 }, Vec)
+		local v2 = setmetatable({ x = 1.5, y = 2.5 }, Vec)
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = s + v1:dot(v2)
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_MetatableAdd(b *testing.B) {
+	runBenchLua(b, `
+		local mt = {}
+		mt.__add = function(a, b)
+			return setmetatable({ x = a.x + b.x, y = a.y + b.y }, mt)
+		end
+		local a = setmetatable({ x = 1.0, y = 2.0 }, mt)
+		local b = setmetatable({ x = 3.0, y = 4.0 }, mt)
+		function run()
+			local c = a
+			for i = 1, 500 do
+				c = c + b
+			end
+			return c.x
+		end
+	`, nil)
+}
+
+// 7. String, math, and builtin stdlib calls
+
+func BenchmarkVM_MathCalls(b *testing.B) {
+	runBenchLua(b, `
+		local floor, abs, sqrt, min, max = math.floor, math.abs, math.sqrt, math.min, math.max
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				local x = sqrt(i)
+				s = s + floor(x) + abs(-x) + min(x, 10) + max(x, 5)
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_StringOps(b *testing.B) {
+	runBenchLua(b, `
+		local byte, sub, len = string.byte, string.sub, string.len
+		local base = "abcdefghijklmnopqrstuvwxyz0123456789"
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				local p = sub(base, 5, 20)
+				if p < "z" then
+					s = s + byte(p, 1) + len(p) + #p
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_BuiltinCalls(b *testing.B) {
+	runBenchLua(b, `
+		local t = { a = 10, b = 20 }
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				if type(t) == "table" then
+					local v = rawget(t, "a")
+					rawset(t, "b", v + i)
+					s = s + tonumber(v) + select("#", 1, 2, 3)
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+// 8. Go <-> Lua boundary calls
+
+func BenchmarkVM_LuaCallsGo(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = goAdd(s, i)
+			end
+			return s
+		end
+	`, func(L *LState) {
+		L.SetGlobal("goAdd", L.NewFunction(func(L *LState) int {
+			a := L.ToNumber(1)
+			c := L.ToNumber(2)
+			L.Push(a + c)
+			return 1
+		}))
+	})
+}
+
+func BenchmarkVM_GoCallsLua(b *testing.B) {
+	L := NewState()
+	defer L.Close()
+	if err := L.DoString(`
+		function luaAdd(a, b)
+			return a + b
+		end
+	`); err != nil {
+		b.Fatal(err)
+	}
+	fn := L.GetGlobal("luaAdd").(*LFunction)
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sum LNumber
+	for i := 0; i < b.N; i++ {
+		L.Push(fn)
+		L.Push(LNumber(i))
+		L.Push(LNumber(1))
+		L.Call(2, 1)
+		sum += L.ToNumber(-1)
+		L.Pop(1)
+	}
+	_ = sum
+}
+
+// 9. Unboxed fast-path Go <-> Lua APIs (PushNumber / GetNumber)
+
+func BenchmarkGoAPI_LuaCallsGoUnboxed(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = goAddFast(s, i)
+			end
+			return s
+		end
+	`, func(L *LState) {
+		L.SetGlobal("goAddFast", L.NewFunction(func(L *LState) int {
+			a, _ := L.GetNumber(1)
+			c, _ := L.GetNumber(2)
+			L.PushNumber(a + c)
+			return 1
+		}))
+	})
+}
+
+func BenchmarkGoAPI_GoCallsLuaUnboxed(b *testing.B) {
+	L := NewState()
+	defer L.Close()
+	if err := L.DoString(`
+		function luaAdd(a, b)
+			return a + b
+		end
+	`); err != nil {
+		b.Fatal(err)
+	}
+	fn := L.GetGlobal("luaAdd").(*LFunction)
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sum LNumber
+	for i := 0; i < b.N; i++ {
+		L.Push(fn)
+		L.PushNumber(LNumber(i))
+		L.PushNumber(1)
+		L.Call(2, 1)
+		v, _ := L.GetNumber(-1)
+		sum += v
+		L.Pop(1)
+	}
+	_ = sum
+}

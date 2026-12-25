@@ -18,30 +18,30 @@ func (ls *LState) CheckAny(n int) LValue {
 }
 
 func (ls *LState) CheckInt(n int) int {
-	v := ls.Get(n)
-	if intv, ok := v.(LNumber); ok {
-		return int(intv)
+	v := ls.getV(n)
+	if v.isNumber() {
+		return int(v.number())
 	}
 	ls.TypeError(n, LTNumber)
 	return 0
 }
 
 func (ls *LState) CheckInt64(n int) int64 {
-	v := ls.Get(n)
-	if intv, ok := v.(LNumber); ok {
-		return int64(intv)
+	v := ls.getV(n)
+	if v.isNumber() {
+		return int64(v.number())
 	}
 	ls.TypeError(n, LTNumber)
 	return 0
 }
 
 func (ls *LState) CheckNumber(n int) LNumber {
-	v := ls.Get(n)
-	if lv, ok := v.(LNumber); ok {
-		return lv
+	v := ls.getV(n)
+	if v.isNumber() {
+		return v.number()
 	}
-	if lv, ok := v.(LString); ok {
-		if num, err := parseNumber(string(lv)); err == nil {
+	if v.isString() {
+		if num, err := parseNumber(v.str()); err == nil {
 			return num
 		}
 	}
@@ -50,70 +50,70 @@ func (ls *LState) CheckNumber(n int) LNumber {
 }
 
 func (ls *LState) CheckString(n int) string {
-	v := ls.Get(n)
-	if lv, ok := v.(LString); ok {
-		return string(lv)
-	} else if LVCanConvToString(v) {
-		return ls.ToString(n)
+	v := ls.getV(n)
+	if v.isString() {
+		return v.str()
+	}
+	if v.isNumber() {
+		return v.number().String()
 	}
 	ls.TypeError(n, LTString)
 	return ""
 }
 
 func (ls *LState) CheckBool(n int) bool {
-	v := ls.Get(n)
-	if lv, ok := v.(LBool); ok {
-		return bool(lv)
+	v := ls.getV(n)
+	if v.ptr == nil && (v.bits == tagFalse || v.bits == tagTrue) {
+		return v.bits == tagTrue
 	}
 	ls.TypeError(n, LTBool)
 	return false
 }
 
 func (ls *LState) CheckTable(n int) *LTable {
-	v := ls.Get(n)
-	if lv, ok := v.(*LTable); ok {
-		return lv
+	v := ls.getV(n)
+	if v.isTable() {
+		return v.table()
 	}
 	ls.TypeError(n, LTTable)
 	return nil
 }
 
 func (ls *LState) CheckFunction(n int) *LFunction {
-	v := ls.Get(n)
-	if lv, ok := v.(*LFunction); ok {
-		return lv
+	v := ls.getV(n)
+	if v.isFunction() {
+		return v.function()
 	}
 	ls.TypeError(n, LTFunction)
 	return nil
 }
 
 func (ls *LState) CheckUserData(n int) *LUserData {
-	v := ls.Get(n)
-	if lv, ok := v.(*LUserData); ok {
-		return lv
+	v := ls.getV(n)
+	if v.isUserData() {
+		return v.userData()
 	}
 	ls.TypeError(n, LTUserData)
 	return nil
 }
 
 func (ls *LState) CheckThread(n int) *LState {
-	v := ls.Get(n)
-	if lv, ok := v.(*LState); ok {
-		return lv
+	v := ls.getV(n)
+	if v.isThread() {
+		return v.thread()
 	}
 	ls.TypeError(n, LTThread)
 	return nil
 }
 
 func (ls *LState) CheckType(n int, typ LValueType) {
-	v := ls.Get(n)
-	if v.Type() != typ {
+	if ls.getV(n).Type() != typ {
 		ls.TypeError(n, typ)
 	}
 }
 
 func (ls *LState) CheckTypes(n int, typs ...LValueType) {
-	vt := ls.Get(n).Type()
+	vt := ls.getV(n).Type()
 	for _, typ := range typs {
 		if vt == typ {
 			return
@@ -123,7 +123,7 @@ func (ls *LState) CheckTypes(n int, typs ...LValueType) {
 	for _, typ := range typs {
 		buf = append(buf, typ.String())
 	}
-	ls.ArgError(n, strings.Join(buf, " or ")+" expected, got "+ls.Get(n).Type().String())
+	ls.ArgError(n, strings.Join(buf, " or ")+" expected, got "+vt.String())
 }
 
 func (ls *LState) CheckOption(n int, options []string) int {
@@ -142,96 +142,96 @@ func (ls *LState) CheckOption(n int, options []string) int {
 /* optType {{{ */
 
 func (ls *LState) OptInt(n int, d int) int {
-	v := ls.Get(n)
-	if v == LNil {
+	v := ls.getV(n)
+	if v.isNil() {
 		return d
 	}
-	if intv, ok := v.(LNumber); ok {
-		return int(intv)
+	if v.isNumber() {
+		return int(v.number())
 	}
 	ls.TypeError(n, LTNumber)
 	return 0
 }
 
 func (ls *LState) OptInt64(n int, d int64) int64 {
-	v := ls.Get(n)
-	if v == LNil {
+	v := ls.getV(n)
+	if v.isNil() {
 		return d
 	}
-	if intv, ok := v.(LNumber); ok {
-		return int64(intv)
+	if v.isNumber() {
+		return int64(v.number())
 	}
 	ls.TypeError(n, LTNumber)
 	return 0
 }
 
 func (ls *LState) OptNumber(n int, d LNumber) LNumber {
-	v := ls.Get(n)
-	if v == LNil {
+	v := ls.getV(n)
+	if v.isNil() {
 		return d
 	}
-	if lv, ok := v.(LNumber); ok {
-		return lv
+	if v.isNumber() {
+		return v.number()
 	}
 	ls.TypeError(n, LTNumber)
 	return 0
 }
 
 func (ls *LState) OptString(n int, d string) string {
-	v := ls.Get(n)
-	if v == LNil {
+	v := ls.getV(n)
+	if v.isNil() {
 		return d
 	}
-	if lv, ok := v.(LString); ok {
-		return string(lv)
+	if v.isString() {
+		return v.str()
 	}
 	ls.TypeError(n, LTString)
 	return ""
 }
 
 func (ls *LState) OptBool(n int, d bool) bool {
-	v := ls.Get(n)
-	if v == LNil {
+	v := ls.getV(n)
+	if v.isNil() {
 		return d
 	}
-	if lv, ok := v.(LBool); ok {
-		return bool(lv)
+	if v.ptr == nil && (v.bits == tagFalse || v.bits == tagTrue) {
+		return v.bits == tagTrue
 	}
 	ls.TypeError(n, LTBool)
 	return false
 }
 
 func (ls *LState) OptTable(n int, d *LTable) *LTable {
-	v := ls.Get(n)
-	if v == LNil {
+	v := ls.getV(n)
+	if v.isNil() {
 		return d
 	}
-	if lv, ok := v.(*LTable); ok {
-		return lv
+	if v.isTable() {
+		return v.table()
 	}
 	ls.TypeError(n, LTTable)
 	return nil
 }
 
 func (ls *LState) OptFunction(n int, d *LFunction) *LFunction {
-	v := ls.Get(n)
-	if v == LNil {
+	v := ls.getV(n)
+	if v.isNil() {
 		return d
 	}
-	if lv, ok := v.(*LFunction); ok {
-		return lv
+	if v.isFunction() {
+		return v.function()
 	}
 	ls.TypeError(n, LTFunction)
 	return nil
 }
 
 func (ls *LState) OptUserData(n int, d *LUserData) *LUserData {
-	v := ls.Get(n)
-	if v == LNil {
+	v := ls.getV(n)
+	if v.isNil() {
 		return d
 	}
-	if lv, ok := v.(*LUserData); ok {
-		return lv
+	if v.isUserData() {
+		return v.userData()
 	}
 	ls.TypeError(n, LTUserData)
 	return nil
@@ -246,7 +246,7 @@ func (ls *LState) ArgError(n int, message string) {
 }
 
 func (ls *LState) TypeError(n int, typ LValueType) {
-	ls.RaiseError("bad argument #%v to %v (%v expected, got %v)", n, ls.rawFrameFuncName(ls.currentFrame), typ.String(), ls.Get(n).Type().String())
+	ls.RaiseError("bad argument #%v to %v (%v expected, got %v)", n, ls.rawFrameFuncName(ls.currentFrame), typ.String(), ls.getV(n).Type().String())
 }
 
 /* }}} */
@@ -287,6 +287,10 @@ func (ls *LState) FindTable(obj *LTable, n string, size int) LValue {
 /* register operations {{{ */
 
 func (ls *LState) RegisterModule(name string, funcs map[string]LGFunction) LValue {
+	return ls.registerModuleFast(name, funcs, nil)
+}
+
+func (ls *LState) registerModuleFast(name string, funcs map[string]LGFunction, ffids map[string]uint8) LValue {
 	tb := ls.FindTable(ls.Get(RegistryIndex).(*LTable), "_LOADED", 1)
 	mod := ls.GetField(tb, name)
 	if mod.Type() != LTTable {
@@ -295,7 +299,13 @@ func (ls *LState) RegisterModule(name string, funcs map[string]LGFunction) LValu
 			ls.RaiseError("name conflict for module(%v)", name)
 		} else {
 			for fname, fn := range funcs {
-				newmodtb.RawSetString(fname, ls.NewFunction(fn))
+				lfn := ls.NewFunction(fn)
+				if ffids != nil {
+					if id, has := ffids[fname]; has {
+						lfn.ffid = id
+					}
+				}
+				newmodtb.RawSetString(fname, lfn)
 			}
 			ls.SetField(tb, name, newmodtb)
 			return newmodtb
@@ -439,9 +449,9 @@ func (ls *LState) PreloadModule(name string, loader LGFunction) {
 
 // Checks whether the given index is an LChannel and returns this channel.
 func (ls *LState) CheckChannel(n int) chan LValue {
-	v := ls.Get(n)
-	if ch, ok := v.(LChannel); ok {
-		return (chan LValue)(ch)
+	v := ls.getV(n)
+	if v.isChannel() {
+		return (chan LValue)(v.channel())
 	}
 	ls.TypeError(n, LTChannel)
 	return nil
@@ -449,12 +459,12 @@ func (ls *LState) CheckChannel(n int) chan LValue {
 
 // If the given index is a LChannel, returns this channel. If this argument is absent or is nil, returns ch. Otherwise, raises an error.
 func (ls *LState) OptChannel(n int, ch chan LValue) chan LValue {
-	v := ls.Get(n)
-	if v == LNil {
+	v := ls.getV(n)
+	if v.isNil() {
 		return ch
 	}
-	if ch, ok := v.(LChannel); ok {
-		return (chan LValue)(ch)
+	if v.isChannel() {
+		return (chan LValue)(v.channel())
 	}
 	ls.TypeError(n, LTChannel)
 	return nil

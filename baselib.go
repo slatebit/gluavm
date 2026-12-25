@@ -16,9 +16,28 @@ func OpenBase(L *LState) int {
 	L.SetGlobal("_G", global)
 	L.SetGlobal("_VERSION", LString(LuaVersion))
 	L.SetGlobal("_GOPHER_LUA_VERSION", LString(PackageName+" "+PackageVersion))
-	basemod := L.RegisterModule("_G", baseFuncs)
-	global.RawSetString("ipairs", L.NewClosure(baseIpairs, L.NewFunction(ipairsaux)))
-	global.RawSetString("pairs", L.NewClosure(basePairs, L.NewFunction(pairsaux)))
+	basemod := L.registerModuleFast("_G", baseFuncs, map[string]uint8{
+		"type":         ffType,
+		"rawget":       ffRawGet,
+		"rawset":       ffRawSet,
+		"rawequal":     ffRawEqual,
+		"tonumber":     ffToNumber,
+		"select":       ffSelect,
+		"getmetatable": ffGetMetatable,
+		"setmetatable": ffSetMetatable,
+		"next":         ffNext,
+	})
+	ipaux := L.NewFunction(ipairsaux)
+	ipaux.ffid = ffIPairsAux
+	ipfn := L.NewClosure(baseIpairs, ipaux)
+	ipfn.ffid = ffIPairs
+	global.RawSetString("ipairs", ipfn)
+
+	paux := L.NewFunction(pairsaux)
+	paux.ffid = ffPairsAux
+	pfn := L.NewClosure(basePairs, paux)
+	pfn.ffid = ffPairs
+	global.RawSetString("pairs", pfn)
 	L.Push(basemod)
 	return 1
 }
@@ -64,6 +83,12 @@ func baseAssert(L *LState) int {
 }
 
 func baseCollectGarbage(L *LState) int {
+	if L.ic != nil && L.ic != &emptyFieldIC {
+		*L.ic = [fieldICSize]fieldIC{}
+	}
+	if L.stack != nil {
+		L.stack.clearUnused()
+	}
 	runtime.GC()
 	return 0
 }
@@ -461,7 +486,7 @@ func baseXPCall(L *LState) int {
 	fn := L.CheckFunction(1)
 	errfunc := L.CheckFunction(2)
 
-	top := L.GetTop()
+	L.SetTop(0)
 	L.Push(fn)
 	if err := L.PCall(0, MultRet, errfunc); err != nil {
 		L.Push(LFalse)
@@ -472,8 +497,8 @@ func baseXPCall(L *LState) int {
 		}
 		return 2
 	} else {
-		L.Insert(LTrue, top+1)
-		return L.GetTop() - top
+		L.Insert(LTrue, 1)
+		return L.GetTop()
 	}
 }
 

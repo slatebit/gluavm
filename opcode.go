@@ -96,8 +96,22 @@ const (
 	OP_VARARG /*     A B     R(A) R(A+1) ... R(A+B-1) = vararg            */
 
 	OP_NOP /* NOP */
+
+	// Specialized opcodes (no RK branches / unboxed number constants / small int table keys)
+	OP_ADDVV     /* A B C   R(A) := R(B) + R(C)                           */
+	OP_ADDVN     /* A B C   R(A) := R(B) + numConsts[C]                   */
+	OP_SUBVV     /* A B C   R(A) := R(B) - R(C)                           */
+	OP_SUBVN     /* A B C   R(A) := R(B) - numConsts[C]                   */
+	OP_MULVV     /* A B C   R(A) := R(B) * R(C)                           */
+	OP_MULVN     /* A B C   R(A) := R(B) * numConsts[C]                   */
+	OP_DIVVV     /* A B C   R(A) := R(B) / R(C)                           */
+	OP_DIVVN     /* A B C   R(A) := R(B) / numConsts[C]                   */
+	OP_LTVN      /* A B C   if ((R(B) <  numConsts[C]) ~= A) then pc++    */
+	OP_LEVN      /* A B C   if ((R(B) <= numConsts[C]) ~= A) then pc++    */
+	OP_GETTABLEI /* A B C   R(A) := R(B)[C] (1 <= C <= 255)               */
+	OP_SETTABLEI /* A B C   R(A)[B] := RK(C) (1 <= B <= 255)              */
 )
-const opCodeMax = OP_NOP
+const opCodeMax = OP_SETTABLEI
 
 type opArgMode int
 
@@ -168,6 +182,18 @@ var opProps = []opProp{
 	opProp{"CLOSURE", false, true, opArgModeU, opArgModeN, opTypeABx},
 	opProp{"VARARG", false, true, opArgModeU, opArgModeN, opTypeABC},
 	opProp{"NOP", false, false, opArgModeR, opArgModeN, opTypeASbx},
+	opProp{"ADDVV", false, true, opArgModeR, opArgModeR, opTypeABC},
+	opProp{"ADDVN", false, true, opArgModeR, opArgModeK, opTypeABC},
+	opProp{"SUBVV", false, true, opArgModeR, opArgModeR, opTypeABC},
+	opProp{"SUBVN", false, true, opArgModeR, opArgModeK, opTypeABC},
+	opProp{"MULVV", false, true, opArgModeR, opArgModeR, opTypeABC},
+	opProp{"MULVN", false, true, opArgModeR, opArgModeK, opTypeABC},
+	opProp{"DIVVV", false, true, opArgModeR, opArgModeR, opTypeABC},
+	opProp{"DIVVN", false, true, opArgModeR, opArgModeK, opTypeABC},
+	opProp{"LTVN", true, false, opArgModeR, opArgModeK, opTypeABC},
+	opProp{"LEVN", true, false, opArgModeR, opArgModeK, opTypeABC},
+	opProp{"GETTABLEI", false, true, opArgModeR, opArgModeU, opTypeABC},
+	opProp{"SETTABLEI", false, false, opArgModeU, opArgModeK, opTypeABC},
 }
 
 func opGetOpCode(inst uint32) int {
@@ -366,6 +392,30 @@ func opToString(inst uint32) string {
 		buf += fmt.Sprintf(";  R(%v) R(%v+1) ... R(%v+%v-1) = vararg", arga, arga, arga, argb)
 	case OP_NOP:
 		/* nothing to do */
+	case OP_ADDVV:
+		buf += fmt.Sprintf("; R(%v) := R(%v) + R(%v)", arga, argb, argc)
+	case OP_ADDVN:
+		buf += fmt.Sprintf("; R(%v) := R(%v) + Knum(%v)", arga, argb, argc)
+	case OP_SUBVV:
+		buf += fmt.Sprintf("; R(%v) := R(%v) - R(%v)", arga, argb, argc)
+	case OP_SUBVN:
+		buf += fmt.Sprintf("; R(%v) := R(%v) - Knum(%v)", arga, argb, argc)
+	case OP_MULVV:
+		buf += fmt.Sprintf("; R(%v) := R(%v) * R(%v)", arga, argb, argc)
+	case OP_MULVN:
+		buf += fmt.Sprintf("; R(%v) := R(%v) * Knum(%v)", arga, argb, argc)
+	case OP_DIVVV:
+		buf += fmt.Sprintf("; R(%v) := R(%v) / R(%v)", arga, argb, argc)
+	case OP_DIVVN:
+		buf += fmt.Sprintf("; R(%v) := R(%v) / Knum(%v)", arga, argb, argc)
+	case OP_LTVN:
+		buf += fmt.Sprintf("; if ((R(%v) <  Knum(%v)) ~= %v) then pc++", argb, argc, arga)
+	case OP_LEVN:
+		buf += fmt.Sprintf("; if ((R(%v) <= Knum(%v)) ~= %v) then pc++", argb, argc, arga)
+	case OP_GETTABLEI:
+		buf += fmt.Sprintf("; R(%v) := R(%v)[%v]", arga, argb, argc)
+	case OP_SETTABLEI:
+		buf += fmt.Sprintf("; R(%v)[%v] := RK(%v)", arga, argb, argc)
 	}
 	return buf
 }

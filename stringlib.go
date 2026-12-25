@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/yuin/gopher-lua/pm"
+	"github.com/slatebit/gluavm/pm"
 )
 
 const emptyLString LString = LString("")
@@ -13,7 +13,11 @@ func OpenString(L *LState) int {
 	var mod *LTable
 	//_, ok := L.G.builtinMts[int(LTString)]
 	//if !ok {
-	mod = L.RegisterModule(StringLibName, strFuncs).(*LTable)
+	mod = L.registerModuleFast(StringLibName, strFuncs, map[string]uint8{
+		"len":  ffStringLen,
+		"byte": ffStringByte,
+		"sub":  ffStringSub,
+	}).(*LTable)
 	gmatch := L.NewClosure(strGmatch, L.NewFunction(strGmatchIter))
 	mod.RawSetString("gmatch", gmatch)
 	mod.RawSetString("gfind", gmatch)

@@ -140,14 +140,44 @@ func (nm LNumber) Format(f fmt.State, c rune) {
 	}
 }
 
+const (
+	nodeEmpty uint8 = iota
+	nodeLive
+	nodeDead
+)
+
+type strNode struct {
+	key   string
+	val   Value
+	hash  uint32
+	state uint8
+}
+
+type anyNode struct {
+	key   Value
+	val   Value
+	hash  uint32
+	state uint8
+}
+
 type LTable struct {
 	Metatable LValue
 
-	array   []LValue
-	dict    map[LValue]LValue
-	strdict map[string]LValue
-	keys    []LValue
-	k2i     map[LValue]int
+	array       []Value
+	strNodes    []strNode
+	anyNodes    []anyNode
+	strMask     uint32
+	strCount    uint32
+	strUsed     uint32
+	anyMask     uint32
+	anyCount    uint32
+	anyUsed     uint32
+	ver         uint64
+	icID        uint64
+	removedHigh int
+	strDelHash  uint32
+	nomm        uint8
+	strCleared  uint8
 }
 
 func (tb *LTable) String() string   { return fmt.Sprintf("table: %p", tb) }
@@ -155,6 +185,7 @@ func (tb *LTable) Type() LValueType { return LTTable }
 
 type LFunction struct {
 	IsG       bool
+	ffid      uint8
 	Env       *LTable
 	Proto     *FunctionProto
 	GFunction LGFunction
@@ -171,9 +202,39 @@ type Global struct {
 	Registry      *LTable
 	Global        *LTable
 
-	builtinMts map[int]LValue
+	builtinMts [9]LValue
+	extMts     map[LValueType]LValue
 	tempFiles  []*os.File
 	gccount    int32
+}
+
+type fieldIC struct {
+	tbID    uint64
+	ver     uint64
+	protoID uint64
+	pc      uint32
+	slot    uint32
+}
+
+const fieldICSize = 256
+const fieldICMask = fieldICSize - 1
+
+// emptyFieldIC is a read-only zeroed IC table shared by newly created coroutines
+// until their first field/global access lazily allocates a private IC table.
+var emptyFieldIC [fieldICSize]fieldIC
+
+const (
+	iterSecArray uint8 = 0
+	iterSecStr   uint8 = 1
+	iterSecAny   uint8 = 2
+)
+
+type iterCursor struct {
+	tbID   uint64
+	ver    uint64
+	regIdx int
+	idx    int
+	sec    uint8
 }
 
 type LState struct {
@@ -186,15 +247,19 @@ type LState struct {
 
 	stop         int32
 	reg          *registry
-	stack        callFrameStack
-	alloc        *allocator
+	stack        *callFrameStack
 	currentFrame *callFrame
 	wrapped      bool
 	uvcache      *Upvalue
 	hasErrorFunc bool
-	mainLoop     func(*LState, *callFrame)
+	pcallDepth   int
+	cCallDepth   int
 	ctx          context.Context
 	ctxCancelFn  context.CancelFunc
+	ic           *[fieldICSize]fieldIC
+	iterCache    [4]iterCursor
+	nextTableID  uint64
+	maxTableID   uint64
 }
 
 func (ls *LState) String() string   { return fmt.Sprintf("thread: %p", ls) }

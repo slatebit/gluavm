@@ -6,7 +6,22 @@ import (
 )
 
 func OpenMath(L *LState) int {
-	mod := L.RegisterModule(MathLibName, mathFuncs).(*LTable)
+	mod := L.registerModuleFast(MathLibName, mathFuncs, map[string]uint8{
+		"abs":   ffMathAbs,
+		"floor": ffMathFloor,
+		"ceil":  ffMathCeil,
+		"sqrt":  ffMathSqrt,
+		"min":   ffMathMin,
+		"max":   ffMathMax,
+		"sin":   ffMathSin,
+		"cos":   ffMathCos,
+		"tan":   ffMathTan,
+		"exp":   ffMathExp,
+		"log":   ffMathLog,
+		"pow":   ffMathPow,
+		"fmod":  ffMathFmod,
+		"atan2": ffMathAtan2,
+	}).(*LTable)
 	mod.RawSetString("pi", LNumber(math.Pi))
 	mod.RawSetString("huge", LNumber(math.MaxFloat64))
 	L.Push(mod)

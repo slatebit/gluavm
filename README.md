@@ -1,6 +1,6 @@
-# GopherLua: VM and compiler for Lua in Go.
+# gluavm (GopherLua fork): High-performance Lua 5.1 VM and compiler in Go
 
-[![PkgGoDev](https://pkg.go.dev/badge/github.com/yuin/gopher-lua.svg)](https://pkg.go.dev/github.com/yuin/gopher-lua) [![test](https://github.com/yuin/gopher-lua/workflows/test/badge.svg?branch=master&event=push)](https://github.com/yuin/gopher-lua/actions?query=workflow:test) [![Coverage Status](https://coveralls.io/repos/github/yuin/gopher-lua/badge.svg?branch=master)](https://coveralls.io/github/yuin/gopher-lua)
+> `github.com/slatebit/gluavm` is a pure-Go (no cgo, no JIT) high-performance fork of [yuin/gopher-lua](https://github.com/yuin/gopher-lua), keeping drop-in Go API and Lua 5.1 compatibility.
 
 GopherLua is a Lua5.1(+ `goto` statement in Lua5.2) VM and compiler written in Go. GopherLua has a same goal
 with Lua: **Be a scripting language with extensible semantics** . It provides
@@ -42,7 +42,7 @@ There are some benchmarks on the [wiki page](https://github.com/yuin/gopher-lua/
 ## Installation
 
 ```bash
-$ go get github.com/yuin/gopher-lua
+$ go get github.com/slatebit/gluavm
 ```
 
 ## Usage
@@ -56,7 +56,7 @@ Import a package.
 
 ```go
 import (
-    "github.com/yuin/gopher-lua"
+    lua "github.com/slatebit/gluavm"
 )
 ```
 
@@ -308,7 +308,7 @@ mymodule.go
 package mymodule
 
 import (
-    "github.com/yuin/gopher-lua"
+    lua "github.com/slatebit/gluavm"
 )
 
 func Loader(L *lua.LState) int {
@@ -338,7 +338,7 @@ package main
 
 import (
     "./mymodule"
-    "github.com/yuin/gopher-lua"
+    lua "github.com/slatebit/gluavm"
 )
 
 func main() {
@@ -784,14 +784,14 @@ func main() {
 Lua has an interpreter called `lua` . GopherLua has an interpreter called `glua` .
 
 ```bash
-go get github.com/yuin/gopher-lua/cmd/glua
+go install github.com/slatebit/gluavm/cmd/glua@latest
 ```
 
 `glua` has same options as `lua` .
 
 ## How to Contribute
 
-See [Guidelines for contributors](https://github.com/yuin/gopher-lua/tree/master/.github/CONTRIBUTING.md) .
+See [Guidelines for contributors](.github/CONTRIBUTING.md).
 
 ## Libraries for GopherLua
 

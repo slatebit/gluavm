@@ -4,8 +4,8 @@ import (
 	"flag"
 	"fmt"
 	"github.com/chzyer/readline"
-	"github.com/yuin/gopher-lua"
-	"github.com/yuin/gopher-lua/parse"
+	lua "github.com/slatebit/gluavm"
+	"github.com/slatebit/gluavm/parse"
 	"os"
 	"runtime/pprof"
 )

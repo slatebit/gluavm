@@ -3,6 +3,8 @@ package lua
 import (
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -40,7 +42,14 @@ type FunctionProto struct {
 	DbgUpvalues        []string
 
 	stringConstants []string
+	strConstHashes  []uint32
+	numConstants    []LNumber
+	kvals           []Value
+	icID            uint64
+	cacheReady      uint32
 }
+
+var protoCacheMu sync.Mutex
 
 /* Upvalue {{{ */
 
@@ -48,29 +57,35 @@ type Upvalue struct {
 	next   *Upvalue
 	reg    *registry
 	index  int
-	value  LValue
+	value  Value
 	closed bool
 }
 
-func (uv *Upvalue) Value() LValue {
-	//if uv.IsClosed() {
+func (uv *Upvalue) ValueV() Value {
 	if uv.closed || uv.reg == nil {
 		return uv.value
 	}
-	//return uv.reg.Get(uv.index)
 	return uv.reg.array[uv.index]
 }
 
-func (uv *Upvalue) SetValue(value LValue) {
-	if uv.IsClosed() {
+func (uv *Upvalue) SetValueV(value Value) {
+	if uv.closed || uv.reg == nil {
 		uv.value = value
 	} else {
-		uv.reg.Set(uv.index, value)
+		uv.reg.SetV(uv.index, value)
 	}
 }
 
+func (uv *Upvalue) Value() LValue {
+	return valToLValue(uv.ValueV())
+}
+
+func (uv *Upvalue) SetValue(value LValue) {
+	uv.SetValueV(valFromLValue(value))
+}
+
 func (uv *Upvalue) Close() {
-	value := uv.Value()
+	value := uv.ValueV()
 	uv.closed = true
 	uv.value = value
 }
@@ -106,7 +121,54 @@ func newFunctionProto(name string) *FunctionProto {
 		DbgUpvalues:        make([]string, 0, 16),
 
 		stringConstants: make([]string, 0, 32),
+		strConstHashes:  make([]uint32, 0, 32),
+		numConstants:    make([]LNumber, 0, 32),
+		kvals:           make([]Value, 0, 32),
 	}
+}
+
+func (fp *FunctionProto) ensureConstCache() {
+	if fp == nil || atomic.LoadUint32(&fp.cacheReady) != 0 {
+		return
+	}
+	fp.initConstCacheSlow()
+}
+
+func (fp *FunctionProto) initConstCacheSlow() {
+	for _, child := range fp.FunctionPrototypes {
+		child.ensureConstCache()
+	}
+	protoCacheMu.Lock()
+	defer protoCacheMu.Unlock()
+	if atomic.LoadUint32(&fp.cacheReady) != 0 {
+		return
+	}
+	n := len(fp.Constants)
+	if len(fp.kvals) != n {
+		sc := make([]string, n)
+		sh := make([]uint32, n)
+		nc := make([]LNumber, n)
+		kv := make([]Value, n)
+		for i, clv := range fp.Constants {
+			switch v := clv.(type) {
+			case LString:
+				s := string(v)
+				sc[i] = s
+				sh[i] = hashString(s)
+			case LNumber:
+				nc[i] = v
+			}
+			kv[i] = valFromLValue(clv)
+		}
+		fp.stringConstants = sc
+		fp.strConstHashes = sh
+		fp.numConstants = nc
+		fp.kvals = kv
+	}
+	if fp.icID == 0 {
+		fp.icID = atomic.AddUint64(&globalProtoICID, 1)
+	}
+	atomic.StoreUint32(&fp.cacheReady, 1)
 }
 
 func (fp *FunctionProto) String() string {

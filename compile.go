@@ -4,9 +4,12 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sync/atomic"
 
-	"github.com/yuin/gopher-lua/ast"
+	"github.com/slatebit/gluavm/ast"
 )
+
+var globalProtoICID uint64
 
 /* internal constants & structs  {{{ */
 
@@ -172,9 +175,10 @@ func (e *CompileError) Error() string {
 } // }}}
 
 type codeStore struct { // {{{
-	codes []uint32
-	lines []int
-	pc    int
+	codes    []uint32
+	lines    []int
+	pc       int
+	overflow bool
 }
 
 func (cd *codeStore) Add(inst uint32, line int) {
@@ -189,14 +193,34 @@ func (cd *codeStore) Add(inst uint32, line int) {
 }
 
 func (cd *codeStore) AddABC(op int, a int, b int, c int, line int) {
+	if a > opMaxArgsA || b > opMaxArgsB || c > opMaxArgsC {
+		cd.overflow = true
+	} else {
+		switch op {
+		case OP_MOVE, OP_LOADNIL, OP_GETTABLE, OP_GETTABLEKS, OP_SELF, OP_UNM, OP_NOT, OP_LEN, OP_TESTSET:
+			if b > opMaxArgsA {
+				cd.overflow = true
+			}
+		case OP_CONCAT:
+			if b > opMaxArgsA || c > opMaxArgsA {
+				cd.overflow = true
+			}
+		}
+	}
 	cd.Add(opCreateABC(op, a, b, c), line)
 }
 
 func (cd *codeStore) AddABx(op int, a int, bx int, line int) {
+	if a > opMaxArgsA {
+		cd.overflow = true
+	}
 	cd.Add(opCreateABx(op, a, bx), line)
 }
 
 func (cd *codeStore) AddASbx(op int, a int, sbx int, line int) {
+	if a > opMaxArgsA {
+		cd.overflow = true
+	}
 	cd.Add(opCreateASbx(op, a, sbx), line)
 }
 
@@ -299,17 +323,19 @@ func (cd *codeStore) Pop() {
 /* {{{ VarNamePool */
 
 type varNamePoolValue struct {
-	Index int
-	Name  string
+	Index  int
+	DbgIdx int
+	Name   string
 }
 
 type varNamePool struct {
-	names  []string
-	offset int
+	names   []string
+	dbgIdxs []int
+	offset  int
 }
 
 func newVarNamePool(offset int) *varNamePool {
-	return &varNamePool{make([]string, 0, 16), offset}
+	return &varNamePool{make([]string, 0, 16), make([]int, 0, 16), offset}
 }
 
 func (vp *varNamePool) Names() []string {
@@ -320,6 +346,7 @@ func (vp *varNamePool) List() []varNamePoolValue {
 	result := make([]varNamePoolValue, len(vp.names), len(vp.names))
 	for i, name := range vp.names {
 		result[i].Index = i + vp.offset
+		result[i].DbgIdx = vp.dbgIdxs[i]
 		result[i].Name = name
 	}
 	return result
@@ -347,7 +374,12 @@ func (vp *varNamePool) RegisterUnique(name string) int {
 }
 
 func (vp *varNamePool) Register(name string) int {
+	return vp.RegisterLocal(name, -1)
+}
+
+func (vp *varNamePool) RegisterLocal(name string, dbgIdx int) int {
 	vp.names = append(vp.names, name)
+	vp.dbgIdxs = append(vp.dbgIdxs, dbgIdx)
 	return len(vp.names) - 1 + vp.offset
 }
 
@@ -415,7 +447,7 @@ type funcContext struct {
 func newFuncContext(sourcename string, parent *funcContext) *funcContext {
 	fc := &funcContext{
 		Proto:           newFunctionProto(sourcename),
-		Code:            &codeStore{make([]uint32, 0, 1024), make([]int, 0, 1024), 0},
+		Code:            &codeStore{codes: make([]uint32, 0, 1024), lines: make([]int, 0, 1024)},
 		Parent:          parent,
 		Upvalues:        newVarNamePool(0),
 		Block:           newCodeBlock(newVarNamePool(0), labelNoJump, nil, nil, 0),
@@ -507,6 +539,9 @@ func (fc *funcContext) ResolveForwardGoto(target *gotoLabelDesc) {
 
 func (fc *funcContext) NewLabel() int {
 	ret := fc.labelId
+	if ret > opMaxArgSbx {
+		raiseCompileError(fc, fc.Proto.LineDefined, "control structure too long")
+	}
 	fc.labelId++
 	return ret
 }
@@ -542,7 +577,8 @@ func (fc *funcContext) BlockLocalVarsCount() int {
 }
 
 func (fc *funcContext) RegisterLocalVar(name string) int {
-	ret := fc.Block.LocalVars.Register(name)
+	dbgIdx := len(fc.Proto.DbgLocals)
+	ret := fc.Block.LocalVars.RegisterLocal(name, dbgIdx)
 	fc.Proto.DbgLocals = append(fc.Proto.DbgLocals, &DbgLocalInfo{Name: name, StartPc: fc.Code.LastPC() + 1})
 	fc.SetRegTop(fc.RegTop() + 1)
 	return ret
@@ -598,7 +634,9 @@ func (fc *funcContext) LeaveBlock() int {
 
 func (fc *funcContext) EndScope() {
 	for _, vr := range fc.Block.LocalVars.List() {
-		fc.Proto.DbgLocals[vr.Index].EndPc = fc.Code.LastPC()
+		if vr.DbgIdx >= 0 && vr.DbgIdx < len(fc.Proto.DbgLocals) {
+			fc.Proto.DbgLocals[vr.DbgIdx].EndPc = fc.Code.LastPC()
+		}
 	}
 }
 
@@ -686,10 +724,187 @@ func compileStmt(context *funcContext, stmt ast.Stmt, isLastStmt bool) { // {{{
 	}
 } // }}}
 
+func lhsAssignsLocal(context *funcContext, lhs []ast.Expr, localReg int) bool {
+	for _, ex := range lhs {
+		if id, ok := ex.(*ast.IdentExpr); ok {
+			if getIdentRefType(context, context, id) == ecLocal && context.FindLocalVar(id.Value) == localReg {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isConstNumExpr(expr ast.Expr) bool {
+	switch ex := expr.(type) {
+	case *ast.NumberExpr:
+		_, err := parseNumber(ex.Value)
+		return err == nil
+	case *constLValueExpr:
+		_, ok := ex.Value.(LNumber)
+		return ok
+	case *ast.UnaryMinusOpExpr:
+		return isConstNumExpr(ex.Expr)
+	case *ast.ArithmeticOpExpr:
+		return isConstNumExpr(ex.Lhs) && isConstNumExpr(ex.Rhs)
+	default:
+		return false
+	}
+}
+
+func isConstConcatExpr(expr ast.Expr) bool {
+	switch ex := expr.(type) {
+	case *ast.StringExpr:
+		return true
+	case *ast.NumberExpr, *ast.UnaryMinusOpExpr, *ast.ArithmeticOpExpr:
+		return isConstNumExpr(ex)
+	case *constLValueExpr:
+		switch ex.Value.(type) {
+		case LString, LNumber:
+			return true
+		}
+		return false
+	case *ast.StringConcatOpExpr:
+		return isConstConcatExpr(ex.Lhs) && isConstConcatExpr(ex.Rhs)
+	default:
+		return false
+	}
+}
+
+func isConstStringExpr(expr ast.Expr) bool {
+	switch ex := expr.(type) {
+	case *ast.StringExpr:
+		return true
+	case *constLValueExpr:
+		_, ok := ex.Value.(LString)
+		return ok
+	case *ast.StringConcatOpExpr:
+		return isConstConcatExpr(ex)
+	default:
+		return false
+	}
+}
+
+func isPureConstScalarExpr(expr ast.Expr) bool {
+	switch ex := expr.(type) {
+	case *ast.NilExpr, *ast.FalseExpr, *ast.TrueExpr, *ast.StringExpr:
+		return true
+	case *ast.NumberExpr, *ast.UnaryMinusOpExpr, *ast.ArithmeticOpExpr:
+		return isConstNumExpr(ex)
+	case *constLValueExpr:
+		switch ex.Value.(type) {
+		case *LNilType, LBool, LNumber, LString:
+			return true
+		}
+		return false
+	case *ast.StringConcatOpExpr:
+		return isConstConcatExpr(ex)
+	case *ast.UnaryNotOpExpr:
+		return isPureConstScalarExpr(ex.Expr)
+	case *ast.UnaryLenOpExpr:
+		return isConstStringExpr(ex.Expr)
+	case *ast.RelationalOpExpr:
+		return isPureConstRelationalExpr(ex)
+	case *ast.LogicalOpExpr:
+		return isPureConstScalarExpr(ex.Lhs) && isPureConstScalarExpr(ex.Rhs)
+	default:
+		return false
+	}
+}
+
+func isPureConstRelationalExpr(ex *ast.RelationalOpExpr) bool {
+	switch ex.Operator {
+	case "==", "~=":
+		return isPureConstScalarExpr(ex.Lhs) && isPureConstScalarExpr(ex.Rhs)
+	case "<", "<=", ">", ">=":
+		return (isConstNumExpr(ex.Lhs) && isConstNumExpr(ex.Rhs)) ||
+			(isConstStringExpr(ex.Lhs) && isConstStringExpr(ex.Rhs))
+	default:
+		return false
+	}
+}
+
+func exprMayObserveLocal(context *funcContext, expr ast.Expr, targetReg int) bool {
+	if expr == nil {
+		return false
+	}
+	switch ex := expr.(type) {
+	case *ast.NilExpr, *ast.FalseExpr, *ast.TrueExpr, *ast.NumberExpr, *ast.StringExpr, *constLValueExpr, *ast.FunctionExpr:
+		return false
+	case *ast.IdentExpr:
+		if getIdentRefType(context, context, ex) == ecLocal {
+			return context.FindLocalVar(ex.Value) == targetReg
+		}
+		return true
+	case *ast.UnaryNotOpExpr:
+		return exprMayObserveLocal(context, ex.Expr, targetReg)
+	case *ast.UnaryMinusOpExpr, *ast.ArithmeticOpExpr:
+		return !isConstNumExpr(ex)
+	case *ast.UnaryLenOpExpr:
+		return !isConstStringExpr(ex.Expr)
+	case *ast.StringConcatOpExpr:
+		return !isConstConcatExpr(ex)
+	case *ast.RelationalOpExpr:
+		return !isPureConstRelationalExpr(ex)
+	case *ast.LogicalOpExpr:
+		return exprMayObserveLocal(context, ex.Lhs, targetReg) || exprMayObserveLocal(context, ex.Rhs, targetReg)
+	case *ast.TableExpr:
+		for _, f := range ex.Fields {
+			if f.Key != nil {
+				switch kx := f.Key.(type) {
+				case *ast.StringExpr, *ast.TrueExpr, *ast.FalseExpr:
+				case *ast.NumberExpr:
+					if num, err := parseNumber(kx.Value); err != nil || math.IsNaN(float64(num)) {
+						return true
+					}
+				default:
+					return true
+				}
+			}
+			if exprMayObserveLocal(context, f.Value, targetReg) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+func canDirectAssignLocal(context *funcContext, stmt *ast.AssignStmt, idx int, targetReg int) bool {
+	for j, lhs := range stmt.Lhs {
+		if j == idx {
+			continue
+		}
+		switch st := lhs.(type) {
+		case *ast.IdentExpr:
+			lt := getIdentRefType(context, context, st)
+			if lt == ecLocal {
+				if context.FindLocalVar(st.Value) == targetReg {
+					return false
+				}
+			} else if j > idx {
+				return false
+			}
+		default:
+			if j > idx {
+				return false
+			}
+		}
+	}
+	for j := idx + 1; j < len(stmt.Rhs); j++ {
+		if exprMayObserveLocal(context, stmt.Rhs[j], targetReg) {
+			return false
+		}
+	}
+	return true
+}
+
 func compileAssignStmtLeft(context *funcContext, stmt *ast.AssignStmt) (int, []*assigncontext) { // {{{
 	reg := context.RegTop()
+	single := len(stmt.Lhs) == 1 && len(stmt.Rhs) == 1
 	acs := make([]*assigncontext, 0, len(stmt.Lhs))
-	for _, lhs := range stmt.Lhs {
+	for i, lhs := range stmt.Lhs {
 		switch st := lhs.(type) {
 		case *ast.IdentExpr:
 			identtype := getIdentRefType(context, context, st)
@@ -700,16 +915,51 @@ func compileAssignStmtLeft(context *funcContext, stmt *ast.AssignStmt) (int, []*
 			case ecUpvalue:
 				context.Upvalues.RegisterUnique(st.Value)
 			case ecLocal:
-				ec.reg = context.FindLocalVar(st.Value)
+				targetReg := context.FindLocalVar(st.Value)
+				if single || canDirectAssignLocal(context, stmt, i, targetReg) {
+					ec.reg = targetReg
+				}
 			}
 			acs = append(acs, &assigncontext{ec, 0, 0, false, false})
 		case *ast.AttrGetExpr:
 			ac := &assigncontext{&expcontext{ecTable, regNotDefined, 0}, 0, 0, false, false}
-			compileExprWithKMVPropagation(context, st.Object, &reg, &ac.ec.reg)
-			ac.keyrk = reg
-			reg += compileExpr(context, reg, st.Key, ecnone(0))
-			if _, ok := st.Key.(*ast.StringExpr); ok {
+			if single {
+				compileExprWithMVPropagation(context, st.Object, &reg, &ac.ec.reg)
+			} else if id, ok := st.Object.(*ast.IdentExpr); ok &&
+				getIdentRefType(context, context, id) == ecLocal &&
+				!lhsAssignsLocal(context, stmt.Lhs[i+1:], context.FindLocalVar(id.Value)) {
+				ac.ec.reg = context.FindLocalVar(id.Value)
+			} else {
+				ac.ec.reg = reg
+				reg += compileExpr(context, reg, st.Object, ecnone(0))
+			}
+			switch kex := st.Key.(type) {
+			case *ast.StringExpr:
 				ac.keyks = true
+				cindex := context.ConstIndex(LString(kex.Value))
+				if cindex <= opMaxIndexRk {
+					ac.keyrk = opRkAsk(cindex)
+				} else {
+					ac.keyrk = reg
+					context.Code.AddABx(OP_LOADK, reg, cindex, sline(kex))
+					reg++
+				}
+			case *ast.NumberExpr:
+				num, err := parseNumber(kex.Value)
+				if err != nil {
+					num = LNumber(math.NaN())
+				}
+				cindex := context.ConstIndex(num)
+				if cindex <= opMaxIndexRk {
+					ac.keyrk = opRkAsk(cindex)
+				} else {
+					ac.keyrk = reg
+					context.Code.AddABx(OP_LOADK, reg, cindex, sline(kex))
+					reg++
+				}
+			default:
+				ac.keyrk = reg
+				reg += compileExpr(context, reg, st.Key, ecnone(0))
 			}
 			acs = append(acs, ac)
 
@@ -723,6 +973,7 @@ func compileAssignStmtLeft(context *funcContext, stmt *ast.AssignStmt) (int, []*
 func compileAssignStmtRight(context *funcContext, stmt *ast.AssignStmt, reg int, acs []*assigncontext) (int, []*assigncontext) { // {{{
 	lennames := len(stmt.Lhs)
 	lenexprs := len(stmt.Rhs)
+	single := lennames == 1 && lenexprs == 1
 	namesassigned := 0
 
 	for namesassigned < lennames {
@@ -740,9 +991,7 @@ func compileAssignStmtRight(context *funcContext, stmt *ast.AssignStmt, reg int,
 			reg += reginc
 			for i := namesassigned; i < namesassigned+int(reginc); i++ {
 				acs[i].needmove = true
-				if acs[i].ec.ctype == ecTable {
-					acs[i].valuerk = regstart + (i - namesassigned)
-				}
+				acs[i].valuerk = regstart + (i - namesassigned)
 			}
 			namesassigned = lennames
 			continue
@@ -754,15 +1003,39 @@ func compileAssignStmtRight(context *funcContext, stmt *ast.AssignStmt, reg int,
 		idx := reg
 		reginc := compileExpr(context, reg, expr, ec)
 		if ec.ctype == ecTable {
-			if _, ok := expr.(*ast.LogicalOpExpr); !ok {
-				context.Code.PropagateKMV(context.RegTop(), &ac.valuerk, &reg, reginc)
+			if single {
+				if _, ok := expr.(*ast.LogicalOpExpr); !ok {
+					context.Code.PropagateKMV(context.RegTop(), &ac.valuerk, &reg, reginc)
+				} else {
+					ac.valuerk = idx
+					reg += reginc
+				}
 			} else {
-				ac.valuerk = idx
+				switch expr.(type) {
+				case *ast.StringExpr, *ast.NumberExpr, *constLValueExpr:
+					lastinst := context.Code.Last()
+					if opGetOpCode(lastinst) == OP_LOADK && opGetArgA(lastinst) >= context.RegTop() {
+						if cindex := opGetArgBx(lastinst); cindex <= opMaxIndexRk {
+							context.Code.Pop()
+							ac.valuerk = opRkAsk(cindex)
+							break
+						}
+					}
+					ac.valuerk = idx
+					reg += reginc
+				default:
+					ac.valuerk = idx
+					reg += reginc
+				}
+			}
+		} else if ec.ctype == ecLocal && ec.reg != regNotDefined {
+			ac.needmove = false
+		} else {
+			ac.needmove = reginc > 0
+			ac.valuerk = idx
+			if reginc > 0 {
 				reg += reginc
 			}
-		} else {
-			ac.needmove = reginc != 0
-			reg += reginc
 		}
 		namesassigned += 1
 	}
@@ -784,31 +1057,25 @@ func compileAssignStmt(context *funcContext, stmt *ast.AssignStmt) { // {{{
 	code := context.Code
 	lennames := len(stmt.Lhs)
 	reg, acs := compileAssignStmtLeft(context, stmt)
-	reg, acs = compileAssignStmtRight(context, stmt, reg, acs)
+	_, acs = compileAssignStmtRight(context, stmt, reg, acs)
 
 	for i := lennames - 1; i >= 0; i-- {
 		ex := stmt.Lhs[i]
 		switch acs[i].ec.ctype {
 		case ecLocal:
 			if acs[i].needmove {
-				code.AddABC(OP_MOVE, context.FindLocalVar(ex.(*ast.IdentExpr).Value), reg, 0, sline(ex))
-				reg -= 1
+				code.AddABC(OP_MOVE, context.FindLocalVar(ex.(*ast.IdentExpr).Value), acs[i].valuerk, 0, sline(ex))
 			}
 		case ecGlobal:
-			code.AddABx(OP_SETGLOBAL, reg, context.ConstIndex(LString(ex.(*ast.IdentExpr).Value)), sline(ex))
-			reg -= 1
+			code.AddABx(OP_SETGLOBAL, acs[i].valuerk, context.ConstIndex(LString(ex.(*ast.IdentExpr).Value)), sline(ex))
 		case ecUpvalue:
-			code.AddABC(OP_SETUPVAL, reg, context.Upvalues.RegisterUnique(ex.(*ast.IdentExpr).Value), 0, sline(ex))
-			reg -= 1
+			code.AddABC(OP_SETUPVAL, acs[i].valuerk, context.Upvalues.RegisterUnique(ex.(*ast.IdentExpr).Value), 0, sline(ex))
 		case ecTable:
 			opcode := OP_SETTABLE
 			if acs[i].keyks {
 				opcode = OP_SETTABLEKS
 			}
 			code.AddABC(opcode, acs[i].ec.reg, acs[i].keyrk, acs[i].valuerk, sline(ex))
-			if !opIsK(acs[i].valuerk) {
-				reg -= 1
-			}
 		}
 	}
 } // }}}
@@ -886,10 +1153,11 @@ func compileReturnStmt(context *funcContext, stmt *ast.ReturnStmt) { // {{{
 		case *ast.FuncCallExpr:
 			if ex.AdjustRet { // return (func())
 				reg += compileExpr(context, reg, ex, ecnone(0))
-			} else {
-				reg += compileExpr(context, reg, ex, ecnone(-2))
-				code.SetOpCode(code.LastPC(), OP_TAILCALL)
+				code.AddABC(OP_RETURN, a, 2, 0, sline(stmt))
+				return
 			}
+			reg += compileExpr(context, reg, ex, ecnone(-2))
+			code.SetOpCode(code.LastPC(), OP_TAILCALL)
 			code.AddABC(OP_RETURN, a, 0, 0, sline(stmt))
 			return
 		}
@@ -1019,9 +1287,13 @@ func compileRepeatStmt(context *funcContext, stmt *ast.RepeatStmt) { // {{{
 } // }}}
 
 func compileBreakStmt(context *funcContext, stmt *ast.BreakStmt) { // {{{
+	needClose := false
 	for block := context.Block; block != nil; block = block.Parent {
+		if block.RefUpvalue {
+			needClose = true
+		}
 		if label := block.BreakLabel; label != labelNoJump {
-			if block.RefUpvalue {
+			if needClose {
 				context.Code.AddABC(OP_CLOSE, block.Parent.LocalVars.LastIndex(), 0, 0, sline(stmt))
 			}
 			context.Code.AddASbx(OP_JMP, 0, label, sline(stmt))
@@ -1035,7 +1307,7 @@ func compileFuncDefStmt(context *funcContext, stmt *ast.FuncDefStmt) { // {{{
 	if stmt.Name.Func == nil {
 		reg := context.RegTop()
 		var treg, kreg int
-		compileExprWithKMVPropagation(context, stmt.Name.Receiver, &reg, &treg)
+		compileExprWithMVPropagation(context, stmt.Name.Receiver, &reg, &treg)
 		kreg = loadRk(context, &reg, stmt.Func, LString(stmt.Name.Method))
 		compileExpr(context, reg, stmt.Func, ecfuncdef)
 		context.Code.AddABC(OP_SETTABLE, treg, kreg, reg, sline(stmt.Name.Receiver))
@@ -1082,10 +1354,15 @@ func compileNumberForStmt(context *funcContext, stmt *ast.NumberForStmt) { // {{
 	context.LeaveBlock()
 
 	flpc := code.LastPC()
-	code.AddASbx(OP_FORLOOP, rindex, bodypc-(flpc+1), sline(stmt))
+	fwd := flpc - bodypc
+	back := bodypc - (flpc + 1)
+	if fwd > opMaxArgSbx || back < -opMaxArgSbx {
+		raiseCompileError(context, sline(stmt), "control structure too long")
+	}
+	code.AddASbx(OP_FORLOOP, rindex, back, sline(stmt))
 
 	context.SetLabelPc(endlabel, code.LastPC())
-	code.SetSbx(bodypc, flpc-bodypc)
+	code.SetSbx(bodypc, fwd)
 
 } // }}}
 
@@ -1101,7 +1378,7 @@ func compileGenericForStmt(context *funcContext, stmt *ast.GenericForStmt) { // 
 	context.RegisterLocalVar("(for state)")
 	context.RegisterLocalVar("(for control)")
 
-	compileRegAssignment(context, stmt.Names, stmt.Exprs, context.RegTop()-3, 3, sline(stmt))
+	compileRegAssignment(context, []string{"(for generator)", "(for state)", "(for control)"}, stmt.Exprs, context.RegTop()-3, 3, sline(stmt))
 
 	code.AddASbx(OP_JMP, 0, fllabel, sline(stmt))
 
@@ -1336,15 +1613,29 @@ func compileFunctionExpr(context *funcContext, funcexpr *ast.FunctionExpr, ec *e
 	context.Proto.Code = context.Code.List()
 	context.Proto.DbgSourcePositions = context.Code.PosList()
 	context.Proto.DbgUpvalues = context.Upvalues.Names()
+	if len(context.Proto.DbgUpvalues) > opMaxArgsA {
+		raiseCompileError(context, context.Proto.LineDefined, "too many upvalues")
+	}
 	context.Proto.NumUpvalues = uint8(len(context.Proto.DbgUpvalues))
 	for _, clv := range context.Proto.Constants {
 		sv := ""
-		if slv, ok := clv.(LString); ok {
-			sv = string(slv)
+		var h uint32
+		var nv LNumber
+		switch v := clv.(type) {
+		case LString:
+			sv = string(v)
+			h = hashString(sv)
+		case LNumber:
+			nv = v
 		}
 		context.Proto.stringConstants = append(context.Proto.stringConstants, sv)
+		context.Proto.strConstHashes = append(context.Proto.strConstHashes, h)
+		context.Proto.numConstants = append(context.Proto.numConstants, nv)
+		context.Proto.kvals = append(context.Proto.kvals, valFromLValue(clv))
 	}
 	patchCode(context)
+	context.Proto.icID = atomic.AddUint64(&globalProtoICID, 1)
+	context.Proto.cacheReady = 1
 } // }}}
 
 func compileTableExpr(context *funcContext, reg int, ex *ast.TableExpr, ec *expcontext) { // {{{
@@ -1362,6 +1653,8 @@ func compileTableExpr(context *funcContext, reg int, ex *ast.TableExpr, ec *expc
 	regbase := reg
 
 	arraycount := 0
+	hashcount := 0
+	pending := 0
 	lastvararg := false
 	for i, field := range ex.Fields {
 		islast := i == len(ex.Fields)-1
@@ -1372,8 +1665,10 @@ func compileTableExpr(context *funcContext, reg int, ex *ast.TableExpr, ec *expc
 			} else {
 				reg += compileExpr(context, reg, field.Value, ecnone(0))
 				arraycount += 1
+				pending += 1
 			}
 		} else {
+			hashcount += 1
 			regorg := reg
 			b := reg
 			compileExprWithKMVPropagation(context, field.Key, &reg, &b)
@@ -1386,33 +1681,33 @@ func compileTableExpr(context *funcContext, reg int, ex *ast.TableExpr, ec *expc
 			code.AddABC(opcode, tablereg, b, c, sline(ex))
 			reg = regorg
 		}
-		flush := arraycount % FieldsPerFlush
-		if (arraycount != 0 && (flush == 0 || islast)) || lastvararg {
+		if pending == FieldsPerFlush || (islast && pending > 0) || lastvararg {
 			reg = regbase
-			num := flush
-			if num == 0 {
-				num = FieldsPerFlush
-			}
-			c := (arraycount-1)/FieldsPerFlush + 1
-			b := num
-			if islast && isVarArgReturnExpr(field.Value) {
+			b := pending
+			var c int
+			if lastvararg {
 				b = 0
+				c = arraycount/FieldsPerFlush + 1
+			} else {
+				c = (arraycount-1)/FieldsPerFlush + 1
 			}
 			line := field.Value
 			if field.Key != nil {
 				line = field.Key
 			}
+			rawC := c
 			if c > 511 {
 				c = 0
 			}
 			code.AddABC(OP_SETLIST, tablereg, b, c, sline(line))
 			if c == 0 {
-				code.Add(uint32(c), sline(line))
+				code.Add(uint32(rawC), sline(line))
 			}
+			pending = 0
 		}
 	}
 	code.SetB(tablepc, int2Fb(arraycount))
-	code.SetC(tablepc, int2Fb(len(ex.Fields)-arraycount))
+	code.SetC(tablepc, int2Fb(hashcount))
 	if shouldmove(ec, tablereg) {
 		code.AddABC(OP_MOVE, ec.reg, tablereg, 0, sline(ex))
 	}
@@ -1668,10 +1963,10 @@ func compileLogicalOpExprAux(context *funcContext, reg int, expr ast.Expr, ec *e
 		}
 	} else {
 		reg += compileExpr(context, reg, expr, ecnone(0))
-		if !hasnextcond {
-			code.AddABC(OP_TEST, a, 0, 0^flip, sline(expr))
-		} else {
+		if jumplabel == lb.e && sreg != a {
 			code.AddABC(OP_TESTSET, sreg, a, 0^flip, sline(expr))
+		} else {
+			code.AddABC(OP_TEST, a, 0, 0^flip, sline(expr))
 		}
 	}
 	code.AddASbx(OP_JMP, 0, jumplabel, sline(expr))
@@ -1679,10 +1974,6 @@ func compileLogicalOpExprAux(context *funcContext, reg int, expr ast.Expr, ec *e
 
 func compileFuncCallExpr(context *funcContext, reg int, expr *ast.FuncCallExpr, ec *expcontext) int { // {{{
 	funcreg := reg
-	if ec.ctype == ecLocal && ec.reg == (int(context.Proto.NumParameters)-1) {
-		funcreg = ec.reg
-		reg = ec.reg
-	}
 	argc := len(expr.Args)
 	islastvararg := false
 	name := "(anonymous)"
@@ -1769,26 +2060,171 @@ func getExprName(context *funcContext, expr ast.Expr) string { // {{{
 } // }}}
 
 func patchCode(context *funcContext) { // {{{
+	if context.Code.overflow {
+		raiseCompileError(context, context.Proto.LineDefined, "register overflow(too many local variables)")
+	}
 	maxreg := 1
 	if np := int(context.Proto.NumParameters); np > 1 {
 		maxreg = np
 	}
 	moven := 0
 	code := context.Code.List()
+	nConsts := len(context.Proto.Constants)
 	for pc := 0; pc < len(code); pc++ {
 		inst := code[pc]
 		curop := opGetOpCode(inst)
 		switch curop {
 		case OP_CLOSURE:
+			if moven > 1 {
+				context.Code.SetOpCode(pc-moven, OP_MOVEN)
+				context.Code.SetC(pc-moven, intMin(moven-1, opMaxArgsC))
+			}
 			pc += int(context.Proto.FunctionPrototypes[opGetArgBx(inst)].NumUpvalues)
+			if reg := opGetArgA(inst); reg > maxreg {
+				maxreg = reg
+			}
 			moven = 0
 			continue
-		case OP_SETGLOBAL, OP_SETUPVAL, OP_EQ, OP_LT, OP_LE, OP_TEST,
-			OP_TAILCALL, OP_RETURN, OP_FORPREP, OP_FORLOOP, OP_TFORLOOP,
-			OP_SETLIST, OP_CLOSE:
+		case OP_ADD, OP_SUB, OP_MUL, OP_DIV:
+			if reg := opGetArgA(inst); reg > maxreg {
+				maxreg = reg
+			}
+			b := opGetArgB(inst)
+			c := opGetArgC(inst)
+			if !opIsK(b) {
+				if !opIsK(c) {
+					switch curop {
+					case OP_ADD:
+						context.Code.SetOpCode(pc, OP_ADDVV)
+					case OP_SUB:
+						context.Code.SetOpCode(pc, OP_SUBVV)
+					case OP_MUL:
+						context.Code.SetOpCode(pc, OP_MULVV)
+					case OP_DIV:
+						context.Code.SetOpCode(pc, OP_DIVVV)
+					}
+				} else {
+					kc := opIndexK(c)
+					if kc < nConsts {
+						if _, ok := context.Proto.Constants[kc].(LNumber); ok {
+							switch curop {
+							case OP_ADD:
+								context.Code.SetOpCode(pc, OP_ADDVN)
+							case OP_SUB:
+								context.Code.SetOpCode(pc, OP_SUBVN)
+							case OP_MUL:
+								context.Code.SetOpCode(pc, OP_MULVN)
+							case OP_DIV:
+								context.Code.SetOpCode(pc, OP_DIVVN)
+							}
+							context.Code.SetC(pc, kc)
+						}
+					}
+				}
+			}
+		case OP_LT, OP_LE:
+			b := opGetArgB(inst)
+			c := opGetArgC(inst)
+			if !opIsK(b) && opIsK(c) {
+				kc := opIndexK(c)
+				if kc < nConsts {
+					if _, ok := context.Proto.Constants[kc].(LNumber); ok {
+						if curop == OP_LT {
+							context.Code.SetOpCode(pc, OP_LTVN)
+						} else {
+							context.Code.SetOpCode(pc, OP_LEVN)
+						}
+						context.Code.SetC(pc, kc)
+					}
+				}
+			}
+		case OP_GETTABLE:
+			if reg := opGetArgA(inst); reg > maxreg {
+				maxreg = reg
+			}
+			c := opGetArgC(inst)
+			if opIsK(c) {
+				kc := opIndexK(c)
+				if kc < nConsts {
+					if n, ok := context.Proto.Constants[kc].(LNumber); ok && isInteger(n) && n >= 1 && n <= 255 {
+						context.Code.SetOpCode(pc, OP_GETTABLEI)
+						context.Code.SetC(pc, int(n))
+					}
+				}
+			}
+		case OP_SETTABLE:
+			if reg := opGetArgA(inst); reg > maxreg {
+				maxreg = reg
+			}
+			b := opGetArgB(inst)
+			if opIsK(b) {
+				kb := opIndexK(b)
+				if kb < nConsts {
+					if n, ok := context.Proto.Constants[kb].(LNumber); ok && isInteger(n) && n >= 1 && n <= 255 {
+						context.Code.SetOpCode(pc, OP_SETTABLEI)
+						context.Code.SetB(pc, int(n))
+					}
+				}
+			}
+		case OP_SETGLOBAL, OP_SETUPVAL, OP_EQ, OP_TEST,
+			OP_CLOSE, OP_NOP:
 			/* nothing to do */
 		case OP_CALL:
-			if reg := opGetArgA(inst) + opGetArgC(inst) - 2; reg > maxreg {
+			a := opGetArgA(inst)
+			if a > maxreg {
+				maxreg = a
+			}
+			if reg := a + opGetArgC(inst) - 2; reg > maxreg {
+				maxreg = reg
+			}
+			if reg := a + opGetArgB(inst) - 1; reg > maxreg {
+				maxreg = reg
+			}
+		case OP_TAILCALL:
+			a := opGetArgA(inst)
+			if a > maxreg {
+				maxreg = a
+			}
+			if reg := a + opGetArgB(inst) - 1; reg > maxreg {
+				maxreg = reg
+			}
+		case OP_RETURN:
+			a := opGetArgA(inst)
+			if reg := a + opGetArgB(inst) - 2; reg > maxreg {
+				maxreg = reg
+			}
+		case OP_FORPREP, OP_FORLOOP:
+			if reg := opGetArgA(inst) + 3; reg > maxreg {
+				maxreg = reg
+			}
+		case OP_TFORLOOP:
+			a := opGetArgA(inst)
+			c := opGetArgC(inst)
+			need := a + 5
+			if a+2+c > need {
+				need = a + 2 + c
+			}
+			if need > maxreg {
+				maxreg = need
+			}
+		case OP_SETLIST:
+			if reg := opGetArgA(inst) + opGetArgB(inst); reg > maxreg {
+				maxreg = reg
+			}
+			if opGetArgC(inst) == 0 {
+				if moven > 1 {
+					context.Code.SetOpCode(pc-moven, OP_MOVEN)
+					context.Code.SetC(pc-moven, intMin(moven-1, opMaxArgsC))
+				}
+				moven = 0
+				pc++
+				continue
+			}
+		case OP_CONCAT:
+			if reg := opGetArgA(inst); reg > maxreg {
+				maxreg = reg
+			}
+			if reg := opGetArgC(inst); reg > maxreg {
 				maxreg = reg
 			}
 		case OP_VARARG:
@@ -1806,18 +2242,33 @@ func patchCode(context *funcContext) { // {{{
 		case OP_JMP: // jump to jump optimization
 			distance := 0
 			count := 0 // avoiding infinite loops
-			for jmp := inst; opGetOpCode(jmp) == OP_JMP && count < 5; jmp = context.Code.At(pc + distance + 1) {
-				d := context.GetLabelPc(opGetArgSbx(jmp)) - pc
-				if d > opMaxArgSbx {
-					if distance == 0 {
+			curPc := pc
+			for jmp := inst; opGetOpCode(jmp) == OP_JMP && count < 5; {
+				var d int
+				if curPc < pc {
+					// Already patched in an earlier iteration: sBx is a relative offset, not a label ID.
+					d = curPc + opGetArgSbx(jmp) - pc
+				} else {
+					d = context.GetLabelPc(opGetArgSbx(jmp)) - pc
+				}
+				if d > opMaxArgSbx || d < -opMaxArgSbx {
+					if count == 0 {
 						raiseCompileError(context, context.Proto.LineDefined, "too long to jump.")
 					}
 					break
 				}
 				distance = d
 				count++
+				nextPc := pc + distance + 1
+				if nextPc == pc || nextPc < 0 || nextPc >= len(code) {
+					break
+				}
+				curPc = nextPc
+				jmp = context.Code.At(nextPc)
 			}
-			if distance == 0 {
+			// Never rewrite the OP_JMP immediately following OP_TFORLOOP into OP_NOP,
+			// because OP_TFORLOOP unconditionally decodes code[pc] as an OP_JMP.
+			if distance == 0 && (pc == 0 || opGetOpCode(context.Code.At(pc-1)) != OP_TFORLOOP) {
 				context.Code.SetOpCode(pc, OP_NOP)
 			} else {
 				context.Code.SetSbx(pc, distance)
@@ -1840,7 +2291,7 @@ func patchCode(context *funcContext) { // {{{
 		}
 	}
 	maxreg++
-	if maxreg > maxRegisters {
+	if maxreg > 255 {
 		raiseCompileError(context, context.Proto.LineDefined, "register overflow(too many local variables)")
 	}
 	context.Proto.NumUsedRegisters = uint8(maxreg)

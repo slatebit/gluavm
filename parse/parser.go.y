@@ -2,7 +2,7 @@
 package parse
 
 import (
-  "github.com/yuin/gopher-lua/ast"
+  "github.com/slatebit/gluavm/ast"
 )
 %}
 %type<stmts> chunk

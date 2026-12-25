@@ -232,27 +232,22 @@ func int2Fb(val int) int {
 	return ((e + 1) << 3) | (x - 8)
 }
 
-func strCmp(s1, s2 string) int {
-	len1 := len(s1)
-	len2 := len(s2)
-	for i := 0; ; i++ {
-		c1 := -1
-		if i < len1 {
-			c1 = int(s1[i])
-		}
-		c2 := -1
-		if i != len2 {
-			c2 = int(s2[i])
-		}
-		switch {
-		case c1 < c2:
-			return -1
-		case c1 > c2:
-			return +1
-		case c1 < 0:
-			return 0
-		}
+func fb2Int(x int) int {
+	e := (x >> 3) & 31
+	if e == 0 {
+		return x
 	}
+	return ((x & 7) + 8) << (e - 1)
+}
+
+func strCmp(s1, s2 string) int {
+	if s1 < s2 {
+		return -1
+	}
+	if s1 > s2 {
+		return 1
+	}
+	return 0
 }
 
 func unsafeFastStringToReadOnlyBytes(s string) (bs []byte) {

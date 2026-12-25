@@ -156,13 +156,11 @@ func TestTableRawSetH(t *testing.T) {
 	tbl := newLTable(0, 0)
 	tbl.RawSetH(LString("key"), LTrue)
 	tbl.RawSetH(LString("key"), LNil)
-	_, found := tbl.dict[LString("key")]
-	errorIfNotEqual(t, false, found)
+	errorIfNotEqual(t, LNil, tbl.RawGetH(LString("key")))
 
 	tbl.RawSetH(LTrue, LTrue)
 	tbl.RawSetH(LTrue, LNil)
-	_, foundb := tbl.dict[LTrue]
-	errorIfNotEqual(t, false, foundb)
+	errorIfNotEqual(t, LNil, tbl.RawGetH(LTrue))
 }
 
 func TestTableRawGetH(t *testing.T) {
@@ -230,4 +228,92 @@ func TestTableForEach(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestTableSparseIntKeys(t *testing.T) {
+	tbl := newLTable(0, 0)
+	tbl.RawSetInt(1000000, LString("big"))
+	if len(tbl.array) > 64 {
+		t.Fatalf("sparse int key expanded array to %d", len(tbl.array))
+	}
+	errorIfNotEqual(t, LString("big"), tbl.RawGetInt(1000000))
+	errorIfNotEqual(t, LString("big"), tbl.RawGet(LNumber(1000000)))
+	errorIfNotEqual(t, 0, tbl.Len())
+	errorIfNotEqual(t, 1000000, tbl.MaxN())
+
+	// Delete sparse key
+	tbl.RawSetInt(1000000, LNil)
+	errorIfNotEqual(t, LNil, tbl.RawGetInt(1000000))
+	errorIfNotEqual(t, 0, tbl.MaxN())
+
+	// Migrate sparse key into array when dense indices catch up
+	tbl2 := newLTable(0, 0)
+	tbl2.RawSetInt(40, LString("forty"))
+	errorIfNotEqual(t, LString("forty"), tbl2.RawGetInt(40))
+	for i := 1; i <= 39; i++ {
+		tbl2.RawSetInt(i, LNumber(i))
+	}
+	errorIfNotEqual(t, 40, tbl2.Len())
+	errorIfNotEqual(t, LString("forty"), tbl2.RawGetInt(40))
+
+	// Ensure no duplicate keys during iteration
+	seen := map[int]int{}
+	for k, v := tbl2.Next(LNil); k != LNil; k, v = tbl2.Next(k) {
+		n := int(k.(LNumber))
+		seen[n]++
+		if n == 40 {
+			errorIfNotEqual(t, LString("forty"), v)
+		}
+	}
+	errorIfNotEqual(t, 40, len(seen))
+	for i := 1; i <= 40; i++ {
+		errorIfNotEqual(t, 1, seen[i])
+	}
+}
+
+func TestTableDeleteDuringPairsAndNoLeak(t *testing.T) {
+	L := NewState()
+	defer L.Close()
+	err := L.DoString(`
+		local t = {}
+		for i = 1, 100 do
+			t["k" .. i] = i
+		end
+		local count = 0
+		for k, v in pairs(t) do
+			count = count + 1
+			t[k] = nil
+		end
+		assert(count == 100, "expected 100 keys, got " .. count)
+		assert(next(t) == nil, "table should be empty")
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTableNommInvalidation(t *testing.T) {
+	L := NewState()
+	defer L.Close()
+	err := L.DoString(`
+		local mt = {}
+		local t = setmetatable({}, mt)
+		-- Trigger negative cache for __index, __newindex, __len
+		assert(t.foo == nil)
+		t.bar = 1
+		assert(t.bar == 1)
+		assert(#t == 0)
+		-- Dynamically attach metamethods to mt: must invalidate nomm!
+		mt.__index = { foo = 42 }
+		assert(t.foo == 42)
+		local wrote = nil
+		mt.__newindex = function(self, k, v) wrote = k .. "=" .. tostring(v) end
+		t.baz = 99
+		assert(wrote == "baz=99")
+		mt.__len = function() return 777 end
+		assert(#t == 777)
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
 }

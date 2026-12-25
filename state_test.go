@@ -20,8 +20,7 @@ func TestCallStackOverflowWhenFixed(t *testing.T) {
 	defer L.Close()
 
 	// expect fixed stack implementation by default (for backwards compatibility)
-	stack := L.stack
-	if _, ok := stack.(*fixedCallFrameStack); !ok {
+	if L.stack.autoGrow {
 		t.Errorf("expected fixed callframe stack by default")
 	}
 
@@ -47,9 +46,8 @@ func TestCallStackOverflowWhenAutoGrow(t *testing.T) {
 	defer L.Close()
 
 	// expect auto growing stack implementation when MinimizeStackMemory is set
-	stack := L.stack
-	if _, ok := stack.(*autoGrowingCallFrameStack); !ok {
-		t.Errorf("expected fixed callframe stack by default")
+	if !L.stack.autoGrow {
+		t.Errorf("expected auto-growing callframe stack when MinimizeStackMemory is set")
 	}
 
 	errorIfScriptNotFail(t, L, `
@@ -648,7 +646,7 @@ func BenchmarkCallFrameStackPushPopShallowFixed(t *testing.B) {
 }
 
 func BenchmarkCallFrameStackPushPopFixedNoInterface(t *testing.B) {
-	stack := newFixedCallFrameStack(256).(*fixedCallFrameStack)
+	stack := newFixedCallFrameStack(256)
 
 	t.ResetTimer()
 
@@ -692,7 +690,7 @@ func BenchmarkCallFrameStackUnwindFixed(t *testing.B) {
 }
 
 func BenchmarkCallFrameStackUnwindFixedNoInterface(t *testing.B) {
-	stack := newFixedCallFrameStack(256).(*fixedCallFrameStack)
+	stack := newFixedCallFrameStack(256)
 
 	t.ResetTimer()
 
@@ -713,45 +711,42 @@ func (registryTestHandler) registryOverflow() {
 
 // test pushing and popping from the registry
 func BenchmarkRegistryPushPopAutoGrow(t *testing.B) {
-	al := newAllocator(32)
 	sz := 256 * 20
-	reg := newRegistry(registryTestHandler(0), sz/2, 64, sz, al)
-	value := LString("test")
+	reg := newRegistry(registryTestHandler(0), sz/2, 64, sz)
+	value := valString("test")
 
 	t.ResetTimer()
 
 	for j := 0; j < t.N; j++ {
 		for i := 0; i < sz; i++ {
-			reg.Push(value)
+			reg.PushV(value)
 		}
 		for i := 0; i < sz; i++ {
-			reg.Pop()
+			reg.PopV()
 		}
 	}
 }
 
 func BenchmarkRegistryPushPopFixed(t *testing.B) {
-	al := newAllocator(32)
 	sz := 256 * 20
-	reg := newRegistry(registryTestHandler(0), sz, 0, sz, al)
-	value := LString("test")
+	reg := newRegistry(registryTestHandler(0), sz, 0, sz)
+	value := valString("test")
 
 	t.ResetTimer()
 
 	for j := 0; j < t.N; j++ {
 		for i := 0; i < sz; i++ {
-			reg.Push(value)
+			reg.PushV(value)
 		}
 		for i := 0; i < sz; i++ {
-			reg.Pop()
+			reg.PopV()
 		}
 	}
 }
 
 func BenchmarkRegistrySetTop(t *testing.B) {
-	al := newAllocator(32)
 	sz := 256 * 20
-	reg := newRegistry(registryTestHandler(0), sz, 32, sz*2, al)
+	reg := newRegistry(registryTestHandler(0), sz, 32, sz*2)
 
 	t.ResetTimer()
 
