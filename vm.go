@@ -97,7 +97,7 @@ func mainLoop(L *LState, baseSp int) {
 			if env.record == nil {
 				icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
 				ic := &L.ic[icIdx]
-				if ic.a == env.icID && ic.b == env.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icFlagShape) == 0 {
+				if ic.a == env.icID && ic.b == env.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icModeMask) == 0 {
 					regArr[lbase+A] = env.nodes[ic.data].val
 					continue
 				}
@@ -129,7 +129,7 @@ func mainLoop(L *LState, baseSp int) {
 				if !v.isNil() {
 					icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
 					ic := &L.ic[icIdx]
-					if ic.a == env.icID && ic.b == env.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icFlagShape) == 0 {
+					if ic.a == env.icID && ic.b == env.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icModeMask) == 0 {
 						env.nodes[ic.data].val = v
 						continue
 					}
@@ -196,23 +196,34 @@ func mainLoop(L *LState, baseSp int) {
 				if rec := tb.record; rec != nil {
 					sid := rec.shapeID
 					if ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icFlagShape) != 0 {
+						var slot uint32
 						if ic.a == sid {
-							if v := rec.slots[ic.data&icSlotMask]; !v.isNil() {
-								regArr[lbase+A] = v
-								continue
-							}
+							slot = ic.data & icSlotMask
 						} else if ic.b == sid {
-							if v := rec.slots[(ic.data>>icSlot1Shift)&icSlotMask]; !v.isNil() {
+							slot = (ic.data >> icSlot1Shift) & icSlotMask
+						} else {
+							goto getTableKSMiss
+						}
+						if slot != icSlotMissing {
+							if v := rec.slots[slot]; !v.isNil() {
 								regArr[lbase+A] = v
 								continue
 							}
 						}
+						if tb.Metatable == LNil {
+							setSlotNil(&regArr[lbase+A])
+							continue
+						}
+						cf.Pc = pc
+						regArr, cf = opGetTableKSMetaOnlyV(L, proto, lbase, A, tb, C)
+						continue
 					}
+				getTableKSMiss:
 					cf.Pc = pc
 					regArr, cf = opGetTableKSMissV(L, proto, lbase, A, pc, icIdx, tb, C)
 					continue
 				}
-				if ic.a == tb.icID && ic.b == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icFlagShape) == 0 {
+				if ic.a == tb.icID && ic.b == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icModeMask) == 0 {
 					regArr[lbase+A] = tb.nodes[ic.data].val
 					continue
 				}
@@ -292,7 +303,7 @@ func mainLoop(L *LState, baseSp int) {
 								}
 							}
 						}
-					} else if ic.a == tb.icID && ic.b == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icFlagShape) == 0 {
+					} else if ic.a == tb.icID && ic.b == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icModeMask) == 0 {
 						tb.nodes[ic.data].val = val
 						continue
 					}
@@ -323,23 +334,34 @@ func mainLoop(L *LState, baseSp int) {
 				if rec := tb.record; rec != nil {
 					sid := rec.shapeID
 					if ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icFlagShape) != 0 {
+						var slot uint32
 						if ic.a == sid {
-							if v := rec.slots[ic.data&icSlotMask]; !v.isNil() {
-								regArr[lbase+A] = v
-								continue
-							}
+							slot = ic.data & icSlotMask
 						} else if ic.b == sid {
-							if v := rec.slots[(ic.data>>icSlot1Shift)&icSlotMask]; !v.isNil() {
+							slot = (ic.data >> icSlot1Shift) & icSlotMask
+						} else {
+							goto selfMiss
+						}
+						if slot != icSlotMissing {
+							if v := rec.slots[slot]; !v.isNil() {
 								regArr[lbase+A] = v
 								continue
 							}
 						}
+						if tb.Metatable == LNil {
+							setSlotNil(&regArr[lbase+A])
+							continue
+						}
+						cf.Pc = pc
+						regArr, cf = opGetTableKSMetaOnlyV(L, proto, lbase, A, tb, C)
+						continue
 					}
+				selfMiss:
 					cf.Pc = pc
 					regArr, cf = opGetTableKSMissV(L, proto, lbase, A, pc, icIdx, tb, C)
 					continue
 				}
-				if ic.a == tb.icID && ic.b == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icFlagShape) == 0 {
+				if ic.a == tb.icID && ic.b == tb.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icModeMask) == 0 {
 					regArr[lbase+A] = tb.nodes[ic.data].val
 					continue
 				}
@@ -522,7 +544,7 @@ func mainLoop(L *LState, baseSp int) {
 					setSlotNumber(&regArr[lbase+A], LNumber(tb.Len()))
 					continue
 				}
-				if mt, ok := tb.Metatable.(*LTable); ok && (mt.nomm&mmLen) != 0 {
+				if mt, ok := tb.Metatable.(*LTable); ok && mt != nil && (mt.nomm&mmLen) != 0 {
 					setSlotNumber(&regArr[lbase+A], LNumber(tb.Len()))
 					continue
 				}
@@ -1420,6 +1442,16 @@ func mainLoop(L *LState, baseSp int) {
 			A := int(inst>>18) & 0xff
 			Bx := int(inst & 0x3ffff)
 			opNewRecordV(L, proto, regArr, lbase, A, Bx)
+
+		case OP_INITRECORD:
+			A := int(inst>>18) & 0xff
+			B := int(inst & 0x1ff)
+			C := int(inst>>9) & 0x1ff
+			cf.Pc = pc
+			regArr, cf = opInitRecordV(L, proto, regArr, lbase, A, B, C)
+
+		default:
+			opInvalidOpcodeV(L, cf, pc, int(inst>>26))
 		}
 		continue
 

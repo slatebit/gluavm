@@ -160,6 +160,7 @@ func (tb *LTable) initNodes(size int) {
 	tb.hashCount = 0
 	tb.hashUsed = 0
 	tb.intHashCount = 0
+	tb.flags |= tableFlagEverDict
 	tb.ver++
 }
 
@@ -198,6 +199,7 @@ func (tb *LTable) toDictionary() {
 	tb.hashUsed = migrated
 	tb.intHashCount = 0
 	tb.record = nil
+	tb.flags |= tableFlagEverDict
 	tb.ver++
 }
 
@@ -324,38 +326,45 @@ func (tb *LTable) rawGetStringHashIC(key string, h uint32) (tvalue, uint32, bool
 	}
 }
 
+// rawSetShapeSlotV updates a known existing slot in a Shape-backed table and
+// returns (slot, existed), where existed is true iff an already-live slot was
+// updated in-place without changing tb.ver.
+func (tb *LTable) rawSetShapeSlotV(rec *shapeStorage, slot int, key string, value tvalue) (uint32, bool) {
+	if len(key) >= 4 && key[0] == '_' && key[1] == '_' {
+		if flag := fastMMFlag(key); flag != 0 {
+			if value.isNil() {
+				tb.nomm |= flag
+			} else {
+				tb.nomm &^= flag
+			}
+		}
+	}
+	old := rec.slots[slot]
+	if value.isNil() {
+		if !old.isNil() {
+			rec.slots[slot] = valNil
+			tb.hashCount--
+			tb.ver++
+		}
+		return 0, false
+	}
+	rec.slots[slot] = value
+	if old.isNil() {
+		rec.everLive |= uint32(1) << uint(slot)
+		tb.hashCount++
+		tb.ver++
+		tb.removedHigh = 0
+		return uint32(slot), false
+	}
+	return uint32(slot), true
+}
+
 // rawSetStringHashV writes value and returns (slot, existed), where existed is
 // true only when updating an already-live slot in-place without changing tb.ver.
 func (tb *LTable) rawSetStringHashV(key string, h uint32, value tvalue) (uint32, bool) {
 	if rec := tb.record; rec != nil {
 		if slot, ok := rec.shape.lookup(key, h); ok {
-			if len(key) >= 4 && key[0] == '_' && key[1] == '_' {
-				if flag := fastMMFlag(key); flag != 0 {
-					if value.isNil() {
-						tb.nomm |= flag
-					} else {
-						tb.nomm &^= flag
-					}
-				}
-			}
-			old := rec.slots[slot]
-			if value.isNil() {
-				if !old.isNil() {
-					rec.slots[slot] = valNil
-					tb.hashCount--
-					tb.ver++
-				}
-				return 0, false
-			}
-			rec.slots[slot] = value
-			if old.isNil() {
-				rec.everLive |= uint32(1) << uint(slot)
-				tb.hashCount++
-				tb.ver++
-				tb.removedHigh = 0
-				return uint32(slot), false
-			}
-			return uint32(slot), true
+			return tb.rawSetShapeSlotV(rec, slot, key, value)
 		}
 		// Writing nil to an absent key must not degrade Shape storage.
 		if value.isNil() {

@@ -16,6 +16,12 @@ func checkCtxSlow(L *LState, cf *callFrame, pc int) bool {
 	return false
 }
 
+//go:noinline
+func opInvalidOpcodeV(L *LState, cf *callFrame, pc, op int) {
+	cf.Pc = pc
+	L.RaiseError("invalid opcode %d", op)
+}
+
 func (ls *LState) ensurePrivateIC() *[fieldICSize]fieldIC {
 	if ls.ic == &emptyFieldIC {
 		ls.ic = new([fieldICSize]fieldIC)
@@ -23,9 +29,20 @@ func (ls *LState) ensurePrivateIC() *[fieldICSize]fieldIC {
 	return ls.ic
 }
 
+func (ls *LState) shouldWarmPrivateIC() bool {
+	if ls.ic != &emptyFieldIC {
+		return true
+	}
+	if ls.icWarmup < icColdWarmupThreshold-1 {
+		ls.icWarmup++
+		return false
+	}
+	return true
+}
+
 //go:noinline
 func (ls *LState) storeDictFieldIC(icIdx uint64, tbID, protoID uint64, pc uint32, ver uint64, slot uint32) {
-	if tbID == 0 || protoID == 0 || (slot&icFlagShape) != 0 {
+	if tbID == 0 || protoID == 0 || (slot&icModeMask) != 0 {
 		return
 	}
 	ic := &ls.ensurePrivateIC()[icIdx]
@@ -37,26 +54,66 @@ func (ls *LState) storeDictFieldIC(icIdx uint64, tbID, protoID uint64, pc uint32
 }
 
 //go:noinline
+func (ls *LState) storeTransitionFieldIC(icIdx uint64, fromShapeID, toShapeID, protoID uint64, pc uint32, toIdx uint16, newSlot uint32) {
+	if fromShapeID == 0 || toShapeID == 0 || protoID == 0 || toIdx == 0 || uint32(toIdx) > icTransIdxMask || newSlot >= maxRecordFields {
+		return
+	}
+	if !ls.shouldWarmPrivateIC() {
+		return
+	}
+	ic := &ls.ensurePrivateIC()[icIdx]
+	// Preserve an active inline Shape overwrite IC at mixed sites, but allow a
+	// transition-dominated phase shift to take over after 4 misses.
+	if ic.protoID == protoID && ic.pc == pc && (ic.data&icFlagShape) != 0 {
+		if (ic.data & icShapeTransMask) != icShapeTransMask {
+			ic.data += icShapeTransStep
+			return
+		}
+	}
+	ic.protoID = protoID
+	ic.a = fromShapeID
+	ic.b = toShapeID
+	ic.pc = pc
+	ic.data = icFlagTransition | (uint32(toIdx) << icTransIdxShift) | newSlot
+}
+
+//go:noinline
 func (ls *LState) storeShapeFieldIC(icIdx uint64, shapeID, protoID uint64, pc uint32, slot uint32) {
-	if shapeID == 0 || protoID == 0 || slot > icSlotMask {
+	if shapeID == 0 || protoID == 0 || slot >= maxRecordFields {
 		return
 	}
 	ic := &ls.ensurePrivateIC()[icIdx]
 	if ic.protoID == protoID && ic.pc == pc && (ic.data&icFlagShape) != 0 {
-		if ic.a == shapeID || ic.b == shapeID {
+		if ic.a == shapeID {
+			ic.data &^= icWay0LowPrio | icShapeTransMask
+			return
+		}
+		if ic.b == shapeID {
+			ic.data &^= icWay1LowPrio | icShapeTransMask
 			return
 		}
 		if ic.b == 0 {
 			ic.b = shapeID
-			ic.data = (ic.data &^ (icSlotMask << icSlot1Shift)) | (slot << icSlot1Shift)
+			ic.data = (ic.data &^ ((icSlotMask << icSlot1Shift) | icWay1LowPrio | icShapeTransMask)) | (slot << icSlot1Shift)
+			return
+		}
+		// Prefer replacing a low-priority nil/missing way before evicting a positive live way.
+		if (ic.data & icWay1LowPrio) != 0 {
+			ic.b = shapeID
+			ic.data = (ic.data &^ ((icSlotMask << icSlot1Shift) | icWay1LowPrio | icShapeTransMask)) | (slot << icSlot1Shift)
+			return
+		}
+		if (ic.data & icWay0LowPrio) != 0 {
+			ic.a = shapeID
+			ic.data = (ic.data &^ (icSlotMask | icWay0LowPrio | icShapeTransMask)) | slot
 			return
 		}
 		if (ic.data & icBitToggle) == 0 {
 			ic.b = shapeID
-			ic.data = (ic.data &^ (icSlotMask << icSlot1Shift)) | (slot << icSlot1Shift) | icBitToggle
+			ic.data = (ic.data &^ ((icSlotMask << icSlot1Shift) | icWay1LowPrio | icShapeTransMask)) | (slot << icSlot1Shift) | icBitToggle
 		} else {
 			ic.a = shapeID
-			ic.data = (ic.data &^ (icSlotMask | icBitToggle)) | slot
+			ic.data = (ic.data &^ (icSlotMask | icWay0LowPrio | icBitToggle | icShapeTransMask)) | slot
 		}
 		return
 	}
@@ -68,12 +125,68 @@ func (ls *LState) storeShapeFieldIC(icIdx uint64, shapeID, protoID uint64, pc ui
 }
 
 //go:noinline
+func (ls *LState) storeShapeLowPrioFieldIC(icIdx uint64, shapeID, protoID uint64, pc uint32, slot uint32) {
+	if shapeID == 0 || protoID == 0 || (slot >= maxRecordFields && slot != icSlotMissing) {
+		return
+	}
+	if !ls.shouldWarmPrivateIC() {
+		return
+	}
+	ic := &ls.ensurePrivateIC()[icIdx]
+	if ic.protoID == protoID && ic.pc == pc {
+		if (ic.data & icModeMask) == 0 {
+			// Do not clobber an active positive Dictionary IC at the same PC for a nil/missing read.
+			return
+		}
+		if (ic.data & icFlagShape) != 0 {
+			if ic.a == shapeID || ic.b == shapeID {
+				return
+			}
+			if ic.b == 0 {
+				ic.b = shapeID
+				ic.data = (ic.data &^ (icSlotMask << icSlot1Shift)) | (slot << icSlot1Shift) | icWay1LowPrio
+				return
+			}
+			low0 := (ic.data & icWay0LowPrio) != 0
+			low1 := (ic.data & icWay1LowPrio) != 0
+			if !low0 && !low1 {
+				// Preserve both positive live ways instead of evicting them for a nil/missing read.
+				return
+			}
+			if !low0 && low1 {
+				ic.b = shapeID
+				ic.data = (ic.data &^ (icSlotMask << icSlot1Shift)) | (slot << icSlot1Shift) | icWay1LowPrio
+				return
+			}
+			if low0 && !low1 {
+				ic.a = shapeID
+				ic.data = (ic.data &^ icSlotMask) | slot | icWay0LowPrio
+				return
+			}
+			if (ic.data & icBitToggle) == 0 {
+				ic.b = shapeID
+				ic.data = (ic.data &^ (icSlotMask << icSlot1Shift)) | (slot << icSlot1Shift) | icWay1LowPrio | icBitToggle
+			} else {
+				ic.a = shapeID
+				ic.data = (ic.data &^ (icSlotMask | icBitToggle)) | slot | icWay0LowPrio
+			}
+			return
+		}
+	}
+	ic.protoID = protoID
+	ic.a = shapeID
+	ic.b = 0
+	ic.pc = pc
+	ic.data = icFlagShape | icWay0LowPrio | slot
+}
+
+//go:noinline
 func opNewRecordV(L *LState, proto *FunctionProto, regArr []tvalue, lbase, A, Bx int) {
 	spec := &proto.recordSpecs[Bx]
 	switch spec.mode {
-	case recModeConst:
+	case recModeConst, recModePartialConst:
 		regArr[lbase+A] = valTable(L.newRecordTableConst(spec))
-	case recModeEmpty:
+	case recModeEmpty, recModeInitEmpty:
 		regArr[lbase+A] = valTable(L.newRecordTableEmpty(spec))
 	case recModeBatch:
 		depth := int(spec.shape.depth)
@@ -90,17 +203,79 @@ func opNewRecordV(L *LState, proto *FunctionProto, regArr []tvalue, lbase, A, Bx
 }
 
 //go:noinline
+func opInitRecordV(L *LState, proto *FunctionProto, regArr []tvalue, lbase, A, B, C int) ([]tvalue, *callFrame) {
+	var val tvalue
+	if (C & opBitRk) != 0 {
+		val = proto.kvals[C & ^opBitRk]
+	} else {
+		val = regArr[lbase+C]
+	}
+	obj := regArr[lbase+A]
+	initSpec := &proto.recordInitSpecs[B]
+	if obj.isTable() {
+		tb := obj.table()
+		if rec := tb.record; rec != nil && rec.shapeID == initSpec.shapeID && tb.Metatable == LNil {
+			slot := initSpec.slot
+			if !val.isNil() && rec.slots[slot].isNil() {
+				rec.slots[slot] = val
+				rec.everLive |= uint32(1) << slot
+				tb.hashCount++
+				tb.ver++
+				tb.removedHigh = 0
+				if initSpec.mmFlag != 0 {
+					tb.nomm &^= initSpec.mmFlag
+				}
+				return regArr, L.currentFrame
+			}
+		}
+	}
+	key := proto.stringConstants[initSpec.keyIdx]
+	h := proto.strConstHashes[initSpec.keyIdx]
+	L.setFieldStringHashV(obj, key, h, val)
+	return L.reg.array, L.currentFrame
+}
+
+//go:noinline
+func opGetTableKSMetaOnlyV(L *LState, proto *FunctionProto, lbase, A int, tb *LTable, C int) ([]tvalue, *callFrame) {
+	kidx := C & ^opBitRk
+	key := proto.stringConstants[kidx]
+	h := proto.strConstHashes[kidx]
+	if mt, ok := tb.Metatable.(*LTable); ok && mt != nil {
+		mi := mt.fastMetaV(mmIndex, "__index", mmHashIndex)
+		if mi.isNil() {
+			setSlotNil(&L.reg.array[lbase+A])
+			return L.reg.array, L.currentFrame
+		}
+		if mi.isTable() {
+			if mv := mi.table().rawGetStringHashV(key, h); !mv.isNil() {
+				L.reg.array[lbase+A] = mv
+				return L.reg.array, L.currentFrame
+			}
+		}
+	}
+	v := L.getFieldStringHashV(valTable(tb), key, h)
+	arr := L.reg.array
+	arr[lbase+A] = v
+	return arr, L.currentFrame
+}
+
+//go:noinline
 func opGetTableKSMissV(L *LState, proto *FunctionProto, lbase, A, pc int, icIdx uint64, tb *LTable, C int) ([]tvalue, *callFrame) {
 	kidx := C & ^opBitRk
 	key := proto.stringConstants[kidx]
 	h := proto.strConstHashes[kidx]
 	if rec := tb.record; rec != nil {
+		// Capture shapeID and install IC BEFORE any potentially reentrant __index lookup.
+		sid := rec.shapeID
 		if slot, ok := rec.shape.lookup(key, h); ok {
 			if v := rec.slots[slot]; !v.isNil() {
-				L.storeShapeFieldIC(icIdx, rec.shapeID, proto.icID, uint32(pc), uint32(slot))
+				L.storeShapeFieldIC(icIdx, sid, proto.icID, uint32(pc), uint32(slot))
 				L.reg.array[lbase+A] = v
 				return L.reg.array, L.currentFrame
 			}
+			L.storeShapeLowPrioFieldIC(icIdx, sid, proto.icID, uint32(pc), uint32(slot))
+		} else {
+			L.storeShapeLowPrioFieldIC(icIdx, sid, proto.icID, uint32(pc), icSlotMissing)
 		}
 	} else if tb.hashCount > 0 {
 		if v, slot, hit := tb.rawGetStringHashIC(key, h); hit {
@@ -113,7 +288,7 @@ func opGetTableKSMissV(L *LState, proto *FunctionProto, lbase, A, pc int, icIdx 
 		setSlotNil(&L.reg.array[lbase+A])
 		return L.reg.array, L.currentFrame
 	}
-	if mt, ok := tb.Metatable.(*LTable); ok {
+	if mt, ok := tb.Metatable.(*LTable); ok && mt != nil {
 		mi := mt.fastMetaV(mmIndex, "__index", mmHashIndex)
 		if mi.isNil() {
 			setSlotNil(&L.reg.array[lbase+A])
@@ -139,24 +314,76 @@ func opSetTableKSMissV(L *LState, proto *FunctionProto, pc int, icIdx uint64, tb
 	h := proto.strConstHashes[kidx]
 	noNewIndex := tb.Metatable == LNil
 	if !noNewIndex {
-		if mt, ok := tb.Metatable.(*LTable); ok && (mt.nomm&mmNewIndex) != 0 {
+		if mt, ok := tb.Metatable.(*LTable); ok && mt != nil && (mt.nomm&mmNewIndex) != 0 {
 			noNewIndex = true
 		}
 	}
 	if noNewIndex {
+		if !val.isNil() {
+			ic := &L.ic[icIdx]
+			if ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icFlagTransition) != 0 {
+				if pool := L.G.shapePool; pool != nil {
+					toIdx := (ic.data >> icTransIdxShift) & icTransIdxMask
+					if int(toIdx) < len(pool.nodes) {
+						if toShape := pool.nodes[toIdx].shape; toShape != nil && toShape.id == ic.b {
+							newSlot := int(ic.data & icSlotMask)
+							if rec := tb.record; rec != nil {
+								if rec.shapeID == ic.a {
+									applyShapeTransition(tb, rec, toShape, newSlot, val)
+									return L.reg.array, L.currentFrame
+								}
+							} else if ic.a == pool.rootShapeID && L.canPromoteEmptyToShape(tb) {
+								applyEmptyToShape(tb, toShape, val)
+								return L.reg.array, L.currentFrame
+							}
+						}
+					}
+				}
+			}
+		}
+		if rec := tb.record; rec != nil {
+			if slot, exists := rec.shape.lookup(key, h); exists {
+				s, existed := tb.rawSetShapeSlotV(rec, slot, key, val)
+				if existed && !val.isNil() {
+					L.storeShapeFieldIC(icIdx, rec.shapeID, proto.icID, uint32(pc), s)
+				}
+				return L.reg.array, L.currentFrame
+			}
+			// Structurally absent key on a Shape table.
+			if val.isNil() {
+				return L.reg.array, L.currentFrame
+			}
+			if len(key) <= maxRecordKeyLen && int(rec.shape.depth) < maxRecordFields {
+				pool := L.ensureShapePool()
+				if toIdx, toShape, ok := pool.resolveTransition(rec.shape, key, h); ok {
+					// Capture fromShapeID and newSlot BEFORE applyShapeTransition mutates rec in-place.
+					fromShapeID := rec.shapeID
+					newSlot := int(rec.shape.depth)
+					applyShapeTransition(tb, rec, toShape, newSlot, val)
+					L.storeTransitionFieldIC(icIdx, fromShapeID, toShape.id, proto.icID, uint32(pc), toIdx, uint32(newSlot))
+					return L.reg.array, L.currentFrame
+				}
+			}
+			tb.rawSetStringHashV(key, h, val)
+			return L.reg.array, L.currentFrame
+		}
+		if !val.isNil() && len(key) <= maxRecordKeyLen && L.canPromoteEmptyToShape(tb) {
+			pool := L.ensureShapePool()
+			if toIdx, toShape, ok := pool.resolveTransition(nil, key, h); ok {
+				applyEmptyToShape(tb, toShape, val)
+				L.storeTransitionFieldIC(icIdx, pool.rootShapeID, toShape.id, proto.icID, uint32(pc), toIdx, 0)
+				return L.reg.array, L.currentFrame
+			}
+		}
 		slot, existed := tb.rawSetStringHashV(key, h, val)
 		if existed && !val.isNil() {
-			if rec := tb.record; rec != nil {
-				L.storeShapeFieldIC(icIdx, rec.shapeID, proto.icID, uint32(pc), slot)
-			} else {
-				L.storeDictFieldIC(icIdx, tb.icID, proto.icID, uint32(pc), tb.ver, slot)
-			}
+			L.storeDictFieldIC(icIdx, tb.icID, proto.icID, uint32(pc), tb.ver, slot)
 		}
 		return L.reg.array, L.currentFrame
 	}
 	if rec := tb.record; rec != nil {
 		if slot, ok := rec.shape.lookup(key, h); ok && !rec.slots[slot].isNil() {
-			tb.rawSetStringHashV(key, h, val)
+			tb.rawSetShapeSlotV(rec, slot, key, val)
 			if !val.isNil() {
 				L.storeShapeFieldIC(icIdx, rec.shapeID, proto.icID, uint32(pc), uint32(slot))
 			}
@@ -174,16 +401,45 @@ func opGetGlobalShapeV(L *LState, proto *FunctionProto, lbase, A, pc, Bx int, en
 	sid := rec.shapeID
 	ic := &L.ic[icIdx]
 	if ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icFlagShape) != 0 {
+		var slot uint32
+		hit := false
 		if ic.a == sid {
-			if v := rec.slots[ic.data&icSlotMask]; !v.isNil() {
-				L.reg.array[lbase+A] = v
-				return L.reg.array, L.currentFrame
-			}
+			slot = ic.data & icSlotMask
+			hit = true
 		} else if ic.b == sid {
-			if v := rec.slots[(ic.data>>icSlot1Shift)&icSlotMask]; !v.isNil() {
-				L.reg.array[lbase+A] = v
+			slot = (ic.data >> icSlot1Shift) & icSlotMask
+			hit = true
+		}
+		if hit {
+			if slot != icSlotMissing {
+				if v := rec.slots[slot]; !v.isNil() {
+					L.reg.array[lbase+A] = v
+					return L.reg.array, L.currentFrame
+				}
+			}
+			if env.Metatable == LNil {
+				setSlotNil(&L.reg.array[lbase+A])
 				return L.reg.array, L.currentFrame
 			}
+			key := proto.stringConstants[Bx]
+			h := proto.strConstHashes[Bx]
+			if mt, ok := env.Metatable.(*LTable); ok && mt != nil {
+				mi := mt.fastMetaV(mmIndex, "__index", mmHashIndex)
+				if mi.isNil() {
+					setSlotNil(&L.reg.array[lbase+A])
+					return L.reg.array, L.currentFrame
+				}
+				if mi.isTable() {
+					if mv := mi.table().rawGetStringHashV(key, h); !mv.isNil() {
+						L.reg.array[lbase+A] = mv
+						return L.reg.array, L.currentFrame
+					}
+				}
+			}
+			v := L.getFieldStringHashV(valTable(env), key, h)
+			arr := L.reg.array
+			arr[lbase+A] = v
+			return arr, L.currentFrame
 		}
 	}
 	key := proto.stringConstants[Bx]
@@ -194,6 +450,9 @@ func opGetGlobalShapeV(L *LState, proto *FunctionProto, lbase, A, pc, Bx int, en
 			L.reg.array[lbase+A] = v
 			return L.reg.array, L.currentFrame
 		}
+		L.storeShapeLowPrioFieldIC(icIdx, sid, proto.icID, uint32(pc), uint32(slot))
+	} else {
+		L.storeShapeLowPrioFieldIC(icIdx, sid, proto.icID, uint32(pc), icSlotMissing)
 	}
 	if env.Metatable == LNil {
 		setSlotNil(&L.reg.array[lbase+A])
@@ -232,7 +491,7 @@ func opSetGlobalShapeV(L *LState, proto *FunctionProto, pc, Bx int, env *LTable,
 	h := proto.strConstHashes[Bx]
 	noNewIndex := env.Metatable == LNil
 	if !noNewIndex {
-		if mt, ok := env.Metatable.(*LTable); ok && (mt.nomm&mmNewIndex) != 0 {
+		if mt, ok := env.Metatable.(*LTable); ok && mt != nil && (mt.nomm&mmNewIndex) != 0 {
 			noNewIndex = true
 		}
 	}
@@ -335,7 +594,7 @@ func opGetTableKSSlowV(L *LState, proto *FunctionProto, lbase, A int, obj tvalue
 			setSlotNil(&L.reg.array[lbase+A])
 			return L.reg.array, L.currentFrame
 		}
-		if mt, ok := tb.Metatable.(*LTable); ok {
+		if mt, ok := tb.Metatable.(*LTable); ok && mt != nil {
 			mi := mt.fastMetaV(mmIndex, "__index", mmHashIndex)
 			if mi.isNil() {
 				setSlotNil(&L.reg.array[lbase+A])
@@ -373,7 +632,7 @@ func opSetTableKSSlowV(L *LState, proto *FunctionProto, lbase int, obj tvalue, B
 			tb.rawSetStringHashV(key, h, val)
 			return L.reg.array, L.currentFrame
 		}
-		if mt, ok := tb.Metatable.(*LTable); ok && (mt.nomm&mmNewIndex) != 0 {
+		if mt, ok := tb.Metatable.(*LTable); ok && mt != nil && (mt.nomm&mmNewIndex) != 0 {
 			tb.rawSetStringHashV(key, h, val)
 			return L.reg.array, L.currentFrame
 		}
@@ -412,7 +671,7 @@ func opSelfSlowV(L *LState, proto *FunctionProto, lbase, A int, selfobj tvalue, 
 			setSlotNil(&L.reg.array[lbase+A])
 			return L.reg.array, L.currentFrame
 		}
-		if mt, ok := tb.Metatable.(*LTable); ok {
+		if mt, ok := tb.Metatable.(*LTable); ok && mt != nil {
 			mi := mt.fastMetaV(mmIndex, "__index", mmHashIndex)
 			if mi.isNil() {
 				setSlotNil(&L.reg.array[lbase+A])

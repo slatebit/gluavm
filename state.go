@@ -841,8 +841,14 @@ func (ls *LState) metatableV(v tvalue, rawget bool) LValue {
 		metatable = ls.G.getBuiltinMt(v.Type())
 	}
 
-	if !rawget && metatable != LNil {
-		if tb, ok := metatable.(*LTable); ok {
+	if metatable == nil || metatable == LNil {
+		return LNil
+	}
+	if tb, ok := metatable.(*LTable); ok {
+		if tb == nil {
+			return LNil
+		}
+		if !rawget {
 			mv := tb.rawGetStringHashV("__metatable", mmHashMt)
 			if !mv.isNil() {
 				return valToLValue(mv)
@@ -864,8 +870,14 @@ func (ls *LState) metatable(lvalue LValue, rawget bool) LValue {
 		metatable = ls.G.getBuiltinMt(obj.Type())
 	}
 
-	if !rawget && metatable != LNil {
-		if tb, ok := metatable.(*LTable); ok {
+	if metatable == nil || metatable == LNil {
+		return LNil
+	}
+	if tb, ok := metatable.(*LTable); ok {
+		if tb == nil {
+			return LNil
+		}
+		if !rawget {
 			mv := tb.rawGetStringHashV("__metatable", mmHashMt)
 			if !mv.isNil() {
 				return valToLValue(mv)
@@ -878,7 +890,7 @@ func (ls *LState) metatable(lvalue LValue, rawget bool) LValue {
 
 func (ls *LState) metaOp1(lvalue LValue, event string) LValue {
 	if mt := ls.metatable(lvalue, true); mt != LNil {
-		if tb, ok := mt.(*LTable); ok {
+		if tb, ok := mt.(*LTable); ok && tb != nil {
 			return tb.RawGetString(event)
 		}
 	}
@@ -887,7 +899,7 @@ func (ls *LState) metaOp1(lvalue LValue, event string) LValue {
 
 func (ls *LState) metaOp1FastV(v tvalue, flag uint8, event string, hash uint32) tvalue {
 	if mt := ls.metatableV(v, true); mt != LNil {
-		if tb, ok := mt.(*LTable); ok {
+		if tb, ok := mt.(*LTable); ok && tb != nil {
 			if flag != 0 {
 				return tb.fastMetaV(flag, event, hash)
 			}
@@ -899,7 +911,7 @@ func (ls *LState) metaOp1FastV(v tvalue, flag uint8, event string, hash uint32) 
 
 func (ls *LState) metaOp2FastV(v1, v2 tvalue, flag uint8, event string, hash uint32) tvalue {
 	if mt := ls.metatableV(v1, true); mt != LNil {
-		if tb, ok := mt.(*LTable); ok {
+		if tb, ok := mt.(*LTable); ok && tb != nil {
 			var ret tvalue
 			if flag != 0 {
 				ret = tb.fastMetaV(flag, event, hash)
@@ -912,7 +924,7 @@ func (ls *LState) metaOp2FastV(v1, v2 tvalue, flag uint8, event string, hash uin
 		}
 	}
 	if mt := ls.metatableV(v2, true); mt != LNil {
-		if tb, ok := mt.(*LTable); ok {
+		if tb, ok := mt.(*LTable); ok && tb != nil {
 			if flag != 0 {
 				return tb.fastMetaV(flag, event, hash)
 			}
@@ -1552,6 +1564,9 @@ func (ls *LState) NewThread() (*LState, context.CancelFunc) {
 // each gob decode must populate a fresh zero-value FunctionProto.
 func (ls *LState) NewFunctionFromProto(proto *FunctionProto) *LFunction {
 	proto.ensureConstCache()
+	if p := ls.G.shapePool; p != nil {
+		p.seedProtoShapes(proto)
+	}
 	return newLFunctionL(proto, ls.Env, int(proto.NumUpvalues))
 }
 
@@ -1964,6 +1979,9 @@ func (ls *LState) Load(reader io.Reader, name string) (*LFunction, error) {
 	if err != nil {
 		return nil, newApiErrorE(ApiErrorSyntax, err)
 	}
+	if p := ls.G.shapePool; p != nil {
+		p.seedProtoShapes(proto)
+	}
 	return newLFunctionL(proto, ls.currentEnv(), 0), nil
 }
 
@@ -2081,8 +2099,12 @@ func (ls *LState) GetMetatable(obj LValue) LValue {
 }
 
 func (ls *LState) SetMetatable(obj LValue, mt LValue) {
-	switch mt.(type) {
-	case *LNilType, *LTable:
+	switch t := mt.(type) {
+	case *LNilType:
+	case *LTable:
+		if t == nil {
+			mt = LNil
+		}
 	default:
 		ls.RaiseError("metatable must be a table or nil, but got %v", mt.Type().String())
 	}

@@ -13,9 +13,21 @@ const (
 	maxBatchRecordFields = 8  // limits per-function frame growth from batch temp slots
 	maxRecordKeyLen      = 64
 
-	recConstNil   = -1
-	recConstFalse = -2
-	recConstTrue  = -3
+	maxDynShapes         = 4096 // 12-bit localIdx limit (nodes[0] is virtual root; 1..4095 are shapes)
+	maxLayoutCache       = 4096 // cap on canonical layout cache in shapePool
+	maxShapeIDAliases    = 8192 // cap on shapeID -> canonical nodeIdx aliases in shapePool
+	maxRootTransitions   = 64   // max outgoing transitions from virtual empty-table root
+	maxShapeTransitions  = 16   // max outgoing transitions from non-root shapes
+	inlineTransCap       = 4    // inline target indices per dynShapeNode (<=4 fan-out avoids map alloc)
+	maxProtoSeedVisit    = 64   // bounded proto-tree visit cap when seeding shapePool
+	maxProtoSeedSpecs    = 128  // bounded recordSpec scan cap per seedProtoShapes call
+	seededProtoCacheSize = 128  // power-of-2 replaceable direct-mapped cache of seeded proto icIDs
+	seededProtoCacheMask = seededProtoCacheSize - 1
+
+	recConstNil     = -1
+	recConstFalse   = -2
+	recConstTrue    = -3
+	recConstDynamic = -4 // valid only in recModePartialConst; initialized explicitly to valNil
 )
 
 // RecordMode specifies how OP_NEWRECORD initializes a Shape-backed record table.
@@ -23,10 +35,12 @@ const (
 type RecordMode uint8
 
 const (
-	recModeInvalid RecordMode = iota
-	recModeBatch              // copy R(A+1..A+depth) from provably non-reentrant expressions
-	recModeConst              // copy immutable constant template values in one shot
-	recModeEmpty              // allocate Shape table with valNil slots before evaluating dynamic fields
+	recModeInvalid      RecordMode = iota
+	recModeBatch                   // copy R(A+1..A+depth) from provably non-reentrant expressions
+	recModeConst                   // copy immutable constant template values in one shot
+	recModeEmpty                   // allocate Shape table with valNil slots (OP_SETTABLEKS path)
+	recModeInitEmpty               // allocate Shape table with valNil slots (OP_INITRECORD-capable)
+	recModePartialConst            // copy partial constant template; dynamic slots left valNil
 )
 
 // RecordLayout describes a compile-time constant-string record table literal.
@@ -34,8 +48,24 @@ const (
 // Callers decoding a gob-encoded FunctionProto must decode into a fresh zero-value FunctionProto.
 type RecordLayout struct {
 	Keys      []string
-	ConstIdxs []int // populated only when Mode == recModeConst
+	ConstIdxs []int // populated when Mode == recModeConst or recModePartialConst
 	Mode      RecordMode
+}
+
+// RecordInit describes a compile-time known-slot initialization site for OP_INITRECORD.
+// Exported fields preserve gob serialization compatibility on FunctionProto.
+type RecordInit struct {
+	LayoutIdx uint32
+	KeyIdx    uint32
+	Slot      uint8
+}
+
+// recordInitSpec is the runtime-cached descriptor for an OP_INITRECORD site.
+type recordInitSpec struct {
+	shapeID uint64
+	keyIdx  uint32
+	slot    uint8
+	mmFlag  uint8
 }
 
 // tableShape is an immutable field layout shared by record tables compiled
@@ -51,8 +81,9 @@ type tableShape struct {
 }
 
 // shapeStorage holds the compact field values for a table in Shape mode.
-// shapeID is immutable and non-zero for the lifetime of the storage; per-slot
-// nil values are checked directly on access so objects with optional nil fields
+// shapeID is always non-zero and equals shape.id; in-place dynamic transitions
+// may advance shape and shapeID within the storage capacity tier. Per-slot nil
+// values are checked directly on access so objects with optional nil fields
 // retain full Shape IC hits on all live fields.
 type shapeStorage struct {
 	shape    *tableShape
@@ -85,7 +116,7 @@ type shapeStorage32 struct {
 // recordSpec is the runtime-cached descriptor for an OP_NEWRECORD site.
 type recordSpec struct {
 	shape    *tableShape
-	values   []tvalue // non-nil only when mode == recModeConst
+	values   []tvalue // non-nil when mode == recModeConst or recModePartialConst
 	liveMask uint32
 	liveCnt  uint32
 	nomm     uint8
@@ -149,13 +180,25 @@ func recordLayoutDedupKey(buf []byte, mode RecordMode, keys []string, constIdxs 
 		buf = append(buf, ':')
 		buf = append(buf, k...)
 	}
-	if mode == recModeConst {
+	if mode == recModeConst || mode == recModePartialConst {
 		buf = append(buf, '|')
 		for _, cidx := range constIdxs {
 			buf = strconv.AppendInt(buf, int64(cidx), 10)
 			buf = append(buf, ',')
 		}
 	}
+	return buf
+}
+
+func recordInitDedupKey(buf []byte, keys []string, slot uint8) []byte {
+	buf = buf[:0]
+	for _, k := range keys {
+		buf = strconv.AppendInt(buf, int64(len(k)), 10)
+		buf = append(buf, ':')
+		buf = append(buf, k...)
+	}
+	buf = append(buf, '#')
+	buf = strconv.AppendInt(buf, int64(slot), 10)
 	return buf
 }
 
@@ -354,11 +397,11 @@ func (fp *FunctionProto) initRecordSpecs(intern *shapeInterner) {
 			}
 		}
 		switch layout.Mode {
-		case recModeBatch, recModeEmpty:
+		case recModeBatch, recModeEmpty, recModeInitEmpty:
 			if len(layout.ConstIdxs) != 0 {
 				panic("unexpected RecordLayout ConstIdxs for non-const mode")
 			}
-		case recModeConst:
+		case recModeConst, recModePartialConst:
 			if len(layout.ConstIdxs) != depth {
 				panic("invalid RecordLayout constant template")
 			}
@@ -370,7 +413,7 @@ func (fp *FunctionProto) initRecordSpecs(intern *shapeInterner) {
 			shape: sh,
 			mode:  layout.Mode,
 		}
-		if layout.Mode == recModeConst {
+		if layout.Mode == recModeConst || layout.Mode == recModePartialConst {
 			vals := make([]tvalue, depth)
 			var liveMask uint32
 			var liveCnt uint32
@@ -379,6 +422,11 @@ func (fp *FunctionProto) initRecordSpecs(intern *shapeInterner) {
 				var v tvalue
 				switch cidx {
 				case recConstNil:
+					v = valNil
+				case recConstDynamic:
+					if layout.Mode != recModePartialConst {
+						panic("invalid recConstDynamic in non-partial RecordLayout")
+					}
 					v = valNil
 				case recConstFalse:
 					v = valFalse
@@ -413,4 +461,416 @@ func (fp *FunctionProto) initRecordSpecs(intern *shapeInterner) {
 		specs[i] = spec
 	}
 	fp.recordSpecs = specs
+}
+
+func (fp *FunctionProto) initRecordInits() {
+	if len(fp.RecordInits) == 0 {
+		fp.recordInitSpecs = nil
+		return
+	}
+	specs := make([]recordInitSpec, len(fp.RecordInits))
+	for i := range fp.RecordInits {
+		// Read-only access to exported RecordInits and RecordLayouts.
+		init := &fp.RecordInits[i]
+		if init.LayoutIdx >= uint32(len(fp.recordSpecs)) || init.LayoutIdx >= uint32(len(fp.RecordLayouts)) {
+			panic("RecordInit layout index out of range")
+		}
+		layout := &fp.RecordLayouts[init.LayoutIdx]
+		if layout.Mode != recModeInitEmpty && layout.Mode != recModePartialConst {
+			panic("RecordInit references incompatible RecordLayout mode")
+		}
+		recSpec := &fp.recordSpecs[init.LayoutIdx]
+		if int(init.Slot) >= int(recSpec.shape.depth) {
+			panic("RecordInit slot out of range")
+		}
+		if layout.Mode == recModePartialConst && layout.ConstIdxs[init.Slot] != recConstDynamic {
+			panic("RecordInit targets non-dynamic slot in partial RecordLayout")
+		}
+		if init.KeyIdx >= uint32(len(fp.Constants)) || init.KeyIdx >= uint32(len(fp.stringConstants)) {
+			panic("RecordInit key index out of range")
+		}
+		ls, ok := fp.Constants[init.KeyIdx].(LString)
+		if !ok || string(ls) != recSpec.shape.keys[init.Slot] {
+			panic("RecordInit key mismatch")
+		}
+		var mmFlag uint8
+		k := recSpec.shape.keys[init.Slot]
+		if len(k) >= 4 && k[0] == '_' && k[1] == '_' {
+			mmFlag = fastMMFlag(k)
+		}
+		specs[i] = recordInitSpec{
+			shapeID: recSpec.shape.id,
+			keyIdx:  init.KeyIdx,
+			slot:    init.Slot,
+			mmFlag:  mmFlag,
+		}
+	}
+	fp.recordInitSpecs = specs
+}
+
+func (fp *FunctionProto) validateRecordInitsCode() {
+	code := fp.Code
+	nCode := len(code)
+	numRegs := int(fp.NumUsedRegisters)
+	numK := len(fp.kvals)
+	numInits := len(fp.recordInitSpecs)
+	for pc := 0; pc < nCode; pc++ {
+		inst := code[pc]
+		switch opGetOpCode(inst) {
+		case OP_SETLIST:
+			if opGetArgC(inst) == 0 {
+				if pc+1 >= nCode {
+					panic("truncated OP_SETLIST extended word")
+				}
+				pc++
+			}
+		case OP_CLOSURE:
+			bx := opGetArgBx(inst)
+			if bx >= len(fp.FunctionPrototypes) || fp.FunctionPrototypes[bx] == nil {
+				panic("OP_CLOSURE prototype index out of range")
+			}
+			nuv := int(fp.FunctionPrototypes[bx].NumUpvalues)
+			if pc+nuv >= nCode {
+				panic("truncated OP_CLOSURE upvalue descriptors")
+			}
+			pc += nuv
+		case OP_NEWRECORD:
+			a := opGetArgA(inst)
+			bx := opGetArgBx(inst)
+			if bx >= len(fp.recordSpecs) {
+				panic("OP_NEWRECORD layout index out of range")
+			}
+			if a >= numRegs {
+				panic("OP_NEWRECORD table register out of range")
+			}
+			if fp.recordSpecs[bx].mode == recModeBatch && a+int(fp.recordSpecs[bx].shape.depth) >= numRegs {
+				panic("OP_NEWRECORD batch registers out of range")
+			}
+		case OP_INITRECORD:
+			a := opGetArgA(inst)
+			b := opGetArgB(inst)
+			c := opGetArgC(inst)
+			if b >= numInits {
+				panic("OP_INITRECORD descriptor index out of range")
+			}
+			if a >= numRegs {
+				panic("OP_INITRECORD table register out of range")
+			}
+			if opIsK(c) {
+				if opIndexK(c) >= numK {
+					panic("OP_INITRECORD constant index out of range")
+				}
+			} else if c >= numRegs {
+				panic("OP_INITRECORD value register out of range")
+			}
+		}
+	}
+}
+
+// dynShapeNode is a compact 32B transition-tree node owned by Global.shapePool.
+// tableShape remains 100% immutable with zero back-pointers to shapePool so
+// returned tables never pin shapePool after its owning Global becomes unreachable.
+type dynShapeNode struct {
+	shape      *tableShape
+	mapTrans   map[string]uint16
+	inlineTo   [inlineTransCap]uint16
+	transCount uint8
+	overflowed bool
+}
+
+// shapePool is a per-Global, lock-free dynamic Shape transition tree lazily
+// allocated on the first runtime property addition or empty-table promotion.
+type shapePool struct {
+	rootShapeID  uint64
+	nodes        []dynShapeNode
+	byShapeID    map[uint64]uint16
+	byLayoutKey  map[string]*tableShape
+	byLayoutNode map[string]uint16
+	seededProtos [seededProtoCacheSize]uint64
+	keyBuf       []byte
+}
+
+func (ls *LState) ensureShapePool() *shapePool {
+	if p := ls.G.shapePool; p != nil {
+		return p
+	}
+	p := &shapePool{
+		rootShapeID:  atomic.AddUint64(&globalShapeID, 1),
+		nodes:        make([]dynShapeNode, 1, 16), // nodes[0] is virtual empty-table root
+		byShapeID:    make(map[uint64]uint16, 16),
+		byLayoutKey:  make(map[string]*tableShape, 16),
+		byLayoutNode: make(map[string]uint16, 16),
+	}
+	ls.G.shapePool = p
+	if cf := ls.currentFrame; cf != nil && cf.Fn != nil && !cf.Fn.IsG && cf.Fn.Proto != nil {
+		p.seedProtoShapes(cf.Fn.Proto)
+	}
+	return p
+}
+
+func (p *shapePool) encodeLayoutKey(keys []string, extra string, hasExtra bool) []byte {
+	buf := p.keyBuf[:0]
+	for _, k := range keys {
+		buf = strconv.AppendInt(buf, int64(len(k)), 10)
+		buf = append(buf, ':')
+		buf = append(buf, k...)
+	}
+	if hasExtra {
+		buf = strconv.AppendInt(buf, int64(len(extra)), 10)
+		buf = append(buf, ':')
+		buf = append(buf, extra...)
+	}
+	p.keyBuf = buf
+	return buf
+}
+
+func (p *shapePool) seedProtoShapes(root *FunctionProto) {
+	if root == nil || len(p.byLayoutKey) >= maxLayoutCache {
+		return
+	}
+	if len(root.recordSpecs) == 0 && len(root.FunctionPrototypes) == 0 {
+		return
+	}
+	if root.icID != 0 && p.seededProtos[root.icID&seededProtoCacheMask] == root.icID {
+		return
+	}
+	var stack [maxProtoSeedVisit]*FunctionProto
+	sp := 0
+	stack[sp] = root
+	sp++
+	visited := make(map[*FunctionProto]struct{}, 8)
+	visits := 0
+	specsScanned := 0
+	for sp > 0 && visits < maxProtoSeedVisit && specsScanned < maxProtoSeedSpecs && len(p.byLayoutKey) < maxLayoutCache {
+		sp--
+		fp := stack[sp]
+		if fp == nil {
+			continue
+		}
+		if _, seen := visited[fp]; seen {
+			continue
+		}
+		visited[fp] = struct{}{}
+		visits++
+		for i := range fp.recordSpecs {
+			if specsScanned >= maxProtoSeedSpecs || len(p.byLayoutKey) >= maxLayoutCache {
+				break
+			}
+			specsScanned++
+			sh := fp.recordSpecs[i].shape
+			if sh == nil {
+				continue
+			}
+			keyBytes := p.encodeLayoutKey(sh.keys, "", false)
+			if _, exists := p.byLayoutKey[string(keyBytes)]; !exists {
+				p.byLayoutKey[string(keyBytes)] = sh
+			}
+		}
+		for i := len(fp.FunctionPrototypes) - 1; i >= 0 && sp < maxProtoSeedVisit; i-- {
+			if child := fp.FunctionPrototypes[i]; child != nil {
+				stack[sp] = child
+				sp++
+			}
+		}
+	}
+	if root.icID != 0 {
+		p.seededProtos[root.icID&seededProtoCacheMask] = root.icID
+	}
+}
+
+func (p *shapePool) lookupEdge(fromIdx uint16, depth int, key string, h uint32) (uint16, bool) {
+	node := &p.nodes[fromIdx]
+	if node.mapTrans != nil {
+		toIdx, ok := node.mapTrans[key]
+		return toIdx, ok
+	}
+	for i := uint8(0); i < node.transCount; i++ {
+		toIdx := node.inlineTo[i]
+		toShape := p.nodes[toIdx].shape
+		if toShape.hashes[depth] == h && toShape.keys[depth] == key {
+			return toIdx, true
+		}
+	}
+	return 0, false
+}
+
+func (p *shapePool) addEdge(fromIdx uint16, depth int, toIdx uint16) {
+	// Always re-index pool.nodes[fromIdx] after any append to pool.nodes.
+	node := &p.nodes[fromIdx]
+	maxOut := maxShapeTransitions
+	if fromIdx == 0 {
+		maxOut = maxRootTransitions
+	}
+	if node.mapTrans == nil {
+		if int(node.transCount) < inlineTransCap {
+			node.inlineTo[node.transCount] = toIdx
+			node.transCount++
+			return
+		}
+		m := make(map[string]uint16, 8)
+		for i := 0; i < inlineTransCap; i++ {
+			existingIdx := node.inlineTo[i]
+			esh := p.nodes[existingIdx].shape
+			m[esh.keys[depth]] = existingIdx
+		}
+		node.inlineTo = [inlineTransCap]uint16{}
+		node.mapTrans = m
+	}
+	toShape := p.nodes[toIdx].shape
+	node.mapTrans[toShape.keys[depth]] = toIdx
+	if len(node.mapTrans) >= maxOut {
+		node.overflowed = true
+	}
+}
+
+// resolveTransition finds or creates the AddProperty transition from fromShape
+// (or the virtual empty-table root when fromShape == nil) on structurally absent key.
+// Precondition: len(key) <= maxRecordKeyLen, depth < maxRecordFields, and key is
+// NOT present in fromShape.
+func (p *shapePool) resolveTransition(fromShape *tableShape, key string, h uint32) (uint16, *tableShape, bool) {
+	var fromIdx uint16
+	var depth int
+	var fromKeys []string
+	haveFrom := false
+
+	if fromShape == nil {
+		fromIdx = 0
+		depth = 0
+		haveFrom = true
+	} else {
+		depth = int(fromShape.depth)
+		fromKeys = fromShape.keys
+		if idx, ok := p.byShapeID[fromShape.id]; ok {
+			fromIdx = idx
+			haveFrom = true
+		} else {
+			fromKeyBytes := p.encodeLayoutKey(fromKeys, "", false)
+			if idx, ok := p.byLayoutNode[string(fromKeyBytes)]; ok {
+				fromIdx = idx
+				haveFrom = true
+				if len(p.byShapeID) < maxShapeIDAliases {
+					p.byShapeID[fromShape.id] = idx
+				}
+			}
+		}
+	}
+
+	// Existing edges always succeed even when source is overflowed or pool is full.
+	if haveFrom {
+		if toIdx, found := p.lookupEdge(fromIdx, depth, key, h); found {
+			return toIdx, p.nodes[toIdx].shape, true
+		}
+		if p.nodes[fromIdx].overflowed {
+			return 0, nil, false
+		}
+	}
+
+	// Check whether the target canonical layout already exists in pool.nodes.
+	targetKeyBytes := p.encodeLayoutKey(fromKeys, key, true)
+	existingToIdx, haveTo := p.byLayoutNode[string(targetKeyBytes)]
+
+	// Atomically verify capacity for all required new nodes (0, 1, or 2) before appending.
+	required := 0
+	if !haveFrom {
+		required++
+	}
+	if !haveTo {
+		required++
+	}
+	if len(p.nodes)+required > maxDynShapes {
+		return 0, nil, false
+	}
+
+	if !haveFrom {
+		fromKeyStr := string(p.encodeLayoutKey(fromKeys, "", false))
+		canonicalFrom := p.byLayoutKey[fromKeyStr]
+		if canonicalFrom == nil {
+			canonicalFrom = fromShape
+			if len(p.byLayoutKey) < maxLayoutCache {
+				p.byLayoutKey[fromKeyStr] = fromShape
+			}
+		}
+		fromIdx = uint16(len(p.nodes))
+		p.nodes = append(p.nodes, dynShapeNode{shape: canonicalFrom})
+		p.byLayoutNode[fromKeyStr] = fromIdx
+		if len(p.byShapeID) < maxShapeIDAliases {
+			p.byShapeID[fromShape.id] = fromIdx
+			if canonicalFrom.id != fromShape.id && len(p.byShapeID) < maxShapeIDAliases {
+				p.byShapeID[canonicalFrom.id] = fromIdx
+			}
+		}
+	}
+
+	var toIdx uint16
+	var toShape *tableShape
+	if haveTo {
+		toIdx = existingToIdx
+		toShape = p.nodes[toIdx].shape
+	} else {
+		// Re-encode target key because !haveFrom above may have overwritten p.keyBuf.
+		targetKeyBytes = p.encodeLayoutKey(fromKeys, key, true)
+		toShape = p.byLayoutKey[string(targetKeyBytes)]
+		if toShape == nil {
+			var keysBuf [maxRecordFields]string
+			copy(keysBuf[:], fromKeys)
+			keysBuf[depth] = key
+			toShape = buildTableShape(keysBuf[:depth+1])
+		}
+		toIdx = uint16(len(p.nodes))
+		p.nodes = append(p.nodes, dynShapeNode{shape: toShape})
+		targetKeyStr := string(targetKeyBytes)
+		p.byLayoutNode[targetKeyStr] = toIdx
+		if len(p.byLayoutKey) < maxLayoutCache {
+			if _, exists := p.byLayoutKey[targetKeyStr]; !exists {
+				p.byLayoutKey[targetKeyStr] = toShape
+			}
+		}
+		if len(p.byShapeID) < maxShapeIDAliases {
+			p.byShapeID[toShape.id] = toIdx
+		}
+	}
+
+	p.addEdge(fromIdx, depth, toIdx)
+	return toIdx, toShape, true
+}
+
+func (ls *LState) canPromoteEmptyToShape(tb *LTable) bool {
+	return tb.record == nil && tb.nodes == nil && tb.hashCount == 0 &&
+		(tb.flags&tableFlagEverDict) == 0 && tb.icID != 0 &&
+		tb != ls.G.Global && tb != ls.G.Registry
+}
+
+func applyEmptyToShape(tb *LTable, toShape *tableShape, val tvalue) {
+	s := &shapeStorage4{}
+	s.slots = s.buf[:1]
+	commitShapeTransition(tb, &s.shapeStorage, toShape, 0, val)
+}
+
+func applyShapeTransition(tb *LTable, rec *shapeStorage, toShape *tableShape, newSlot int, val tvalue) {
+	if newSlot < cap(rec.slots) {
+		rec.slots = rec.slots[:newSlot+1]
+		commitShapeTransition(tb, rec, toShape, newSlot, val)
+		return
+	}
+	// Cross-tier growth (4->8->16->32): never clear old rec.slots so active ForEach snapshots stay valid.
+	newRec := newShapeStorage(toShape)
+	copy(newRec.slots[:newSlot], rec.slots)
+	newRec.everLive = rec.everLive
+	commitShapeTransition(tb, newRec, toShape, newSlot, val)
+}
+
+func commitShapeTransition(tb *LTable, rec *shapeStorage, toShape *tableShape, newSlot int, val tvalue) {
+	rec.slots[newSlot] = val
+	rec.everLive |= uint32(1) << uint(newSlot)
+	rec.shape = toShape
+	rec.shapeID = toShape.id
+	tb.record = rec
+	tb.hashCount++
+	tb.ver++
+	tb.removedHigh = 0
+	if toShape.mmMask != 0 {
+		if k := toShape.keys[newSlot]; len(k) >= 4 && k[0] == '_' && k[1] == '_' {
+			tb.nomm &^= fastMMFlag(k)
+		}
+	}
 }

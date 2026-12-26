@@ -108,11 +108,12 @@ const (
 	OP_DIVVN     /* A B C   R(A) := R(B) / numConsts[C]                   */
 	OP_LTVN      /* A B C   if ((R(B) <  numConsts[C]) ~= A) then pc++    */
 	OP_LEVN      /* A B C   if ((R(B) <= numConsts[C]) ~= A) then pc++    */
-	OP_GETTABLEI /* A B C   R(A) := R(B)[C] (1 <= C <= 255)               */
-	OP_SETTABLEI /* A B C   R(A)[B] := RK(C) (1 <= B <= 255)              */
-	OP_NEWRECORD /* A Bx    R(A) := new record table(RecordLayouts[Bx])   */
+	OP_GETTABLEI  /* A B C   R(A) := R(B)[C] (1 <= C <= 255)               */
+	OP_SETTABLEI  /* A B C   R(A)[B] := RK(C) (1 <= B <= 255)              */
+	OP_NEWRECORD  /* A Bx    R(A) := new record table(RecordLayouts[Bx])   */
+	OP_INITRECORD /* A B C   R(A)[RecordInits[B]] := RK(C)                 */
 )
-const opCodeMax = OP_NEWRECORD
+const opCodeMax = OP_INITRECORD
 
 type opArgMode int
 
@@ -196,6 +197,7 @@ var opProps = []opProp{
 	opProp{"GETTABLEI", false, true, opArgModeR, opArgModeU, opTypeABC},
 	opProp{"SETTABLEI", false, false, opArgModeU, opArgModeK, opTypeABC},
 	opProp{"NEWRECORD", false, true, opArgModeU, opArgModeN, opTypeABx},
+	opProp{"INITRECORD", false, false, opArgModeU, opArgModeK, opTypeABC},
 }
 
 func opGetOpCode(inst uint32) int {
@@ -420,6 +422,8 @@ func opToString(inst uint32) string {
 		buf += fmt.Sprintf("; R(%v)[%v] := RK(%v)", arga, argb, argc)
 	case OP_NEWRECORD:
 		buf += fmt.Sprintf("; R(%v) := record(layout=%v)", arga, argbx)
+	case OP_INITRECORD:
+		buf += fmt.Sprintf("; R(%v)[init=%v] := RK(%v)", arga, argb, argc)
 	}
 	return buf
 }

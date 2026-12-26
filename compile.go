@@ -445,6 +445,8 @@ type funcContext struct {
 	shapeIntern     *shapeInterner
 	rootIntern      shapeInterner
 	recordLayoutMap map[string]int
+	recordInitMap   map[string]int
+	reservedLayouts int
 }
 
 func newFuncContext(sourcename string, parent *funcContext) *funcContext {
@@ -1652,6 +1654,7 @@ func compileFunctionExpr(context *funcContext, funcexpr *ast.FunctionExpr, ec *e
 	}
 	context.Proto.initRecordSpecs(context.shapeIntern)
 	patchCode(context)
+	context.Proto.initRecordInits()
 	context.Proto.icID = atomic.AddUint64(&globalProtoICID, 1)
 	context.Proto.cacheReady = 1
 } // }}}
@@ -1728,13 +1731,13 @@ func (fc *funcContext) addRecordLayout(mode RecordMode, keys []string, constIdxs
 			return idx, true
 		}
 	}
-	if len(fc.Proto.RecordLayouts) > opMaxArgBx {
+	if len(fc.Proto.RecordLayouts)+fc.reservedLayouts > opMaxArgBx {
 		return 0, false
 	}
 	layoutKeys := make([]string, len(keys))
 	copy(layoutKeys, keys)
 	var layoutConsts []int
-	if mode == recModeConst {
+	if mode == recModeConst || mode == recModePartialConst {
 		layoutConsts = make([]int, len(constIdxs))
 		copy(layoutConsts, constIdxs)
 	}
@@ -1748,6 +1751,30 @@ func (fc *funcContext) addRecordLayout(mode RecordMode, keys []string, constIdxs
 		fc.recordLayoutMap = make(map[string]int, 8)
 	}
 	fc.recordLayoutMap[string(buf)] = idx
+	return idx, true
+}
+
+func (fc *funcContext) addRecordInit(layoutIdx int, keys []string, slot uint8, keyIdx int) (int, bool) {
+	buf := recordInitDedupKey(fc.shapeIntern.buf, keys, slot)
+	fc.shapeIntern.buf = buf
+	if fc.recordInitMap != nil {
+		if idx, ok := fc.recordInitMap[string(buf)]; ok {
+			return idx, true
+		}
+	}
+	if len(fc.Proto.RecordInits) > opMaxArgsB {
+		return 0, false
+	}
+	idx := len(fc.Proto.RecordInits)
+	fc.Proto.RecordInits = append(fc.Proto.RecordInits, RecordInit{
+		LayoutIdx: uint32(layoutIdx),
+		KeyIdx:    uint32(keyIdx),
+		Slot:      slot,
+	})
+	if fc.recordInitMap == nil {
+		fc.recordInitMap = make(map[string]int, 16)
+	}
+	fc.recordInitMap[string(buf)] = idx
 	return idx, true
 }
 
@@ -1845,28 +1872,118 @@ func tryCompileRecordTableExpr(context *funcContext, reg int, ex *ast.TableExpr,
 		return true
 	}
 
-	// Path B2: pre-allocate empty Shape table, then populate fields in exact source order
-	// with OP_SETTABLEKS. Preserves debug.getlocal visibility on any call/metamethod and
-	// uses the exact same register peak as OP_NEWTABLE.
+	// Path B2: pre-allocate Shape table (pre-filling safe constant prefix when
+	// present), then populate remaining fields in exact source order.
+	// Preserves debug.getlocal visibility on any call/metamethod, exact HEAD
+	// constant-pool insertion order, and the exact same register peak as OP_NEWTABLE.
 	tablereg := reg
 	if tablereg > opMaxArgsA {
 		return false
 	}
-	specIdx, ok := context.addRecordLayout(recModeEmpty, keys, nil)
-	if !ok {
+	if len(context.Proto.RecordLayouts)+context.reservedLayouts > opMaxArgBx {
 		return false
 	}
+	context.reservedLayouts++
+	firstReentrantIdx := n
+	for i, field := range ex.Fields {
+		if _, ok := recordValuePureNonReentrant(context, field.Value, 0); !ok {
+			firstReentrantIdx = i
+			break
+		}
+	}
+	// Pass 1: identify prefillable safe constants before firstReentrantIdx without
+	// touching context.Proto.Constants so constant-pool ordering stays identical to HEAD.
+	var prefillVals [maxRecordFields]LValue
+	var prefillTags [maxRecordFields]int
+	var prefilledBuf [maxRecordFields]bool
+	hasNonNilPrefill := false
+	for i := 0; i < firstReentrantIdx; i++ {
+		lv, tag, ok := recordConstValue(ex.Fields[i].Value)
+		if !ok {
+			continue
+		}
+		prefillVals[i] = lv
+		prefillTags[i] = tag
+		prefilledBuf[i] = true
+		if tag != recConstNil {
+			hasNonNilPrefill = true
+		}
+	}
+
 	code := context.Code
-	code.AddABx(OP_NEWRECORD, tablereg, specIdx, sline(ex))
+	code.AddABx(OP_NEWRECORD, tablereg, 0, sline(ex))
+	newRecPc := code.LastPC()
 	reg++
-	for _, field := range ex.Fields {
+
+	type pendingRecordInit struct {
+		pc     int
+		slot   uint8
+		keyIdx int
+	}
+	var partialConstsBuf [maxRecordFields]int
+	var pendingBuf [maxRecordFields]pendingRecordInit
+	nPending := 0
+
+	// Pass 2: walk fields in exact source order, registering keys and values in the
+	// same sequence as OP_NEWTABLE + OP_SETTABLEKS so RK boundaries never shift.
+	for i, field := range ex.Fields {
+		if hasNonNilPrefill && prefilledBuf[i] {
+			_ = context.ConstIndex(LString(keys[i]))
+			if prefillTags[i] < 0 {
+				partialConstsBuf[i] = prefillTags[i]
+			} else {
+				partialConstsBuf[i] = context.ConstIndex(prefillVals[i])
+			}
+			continue
+		}
+		partialConstsBuf[i] = recConstDynamic
 		regorg := reg
+		keyIdx := context.ConstIndex(LString(keys[i]))
+		if keyIdx <= opMaxIndexRk {
+			c := reg
+			compileExprWithKMVPropagation(context, field.Value, &reg, &c)
+			code.AddABC(OP_INITRECORD, tablereg, 0, c, sline(ex))
+			pendingBuf[nPending] = pendingRecordInit{
+				pc:     code.LastPC(),
+				slot:   uint8(i),
+				keyIdx: keyIdx,
+			}
+			nPending++
+			reg = regorg
+			continue
+		}
+		// High constant key (>255): preserve exact original B2 OP_SETTABLEKS path
+		// including temporary key register behavior for debug.getlocal/setlocal.
 		b := reg
-		compileExprWithKMVPropagation(context, field.Key, &reg, &b)
+		code.AddABx(OP_LOADK, b, keyIdx, sline(ex))
+		reg++
 		c := reg
 		compileExprWithKMVPropagation(context, field.Value, &reg, &c)
 		code.AddABC(OP_SETTABLEKS, tablereg, b, c, sline(ex))
 		reg = regorg
+	}
+
+	context.reservedLayouts--
+	var specIdx int
+	var ok bool
+	if hasNonNilPrefill {
+		specIdx, ok = context.addRecordLayout(recModePartialConst, keys, partialConstsBuf[:n])
+	} else {
+		specIdx, ok = context.addRecordLayout(recModeInitEmpty, keys, nil)
+	}
+	if !ok {
+		raiseCompileError(context, sline(ex), "too many record layouts in function")
+	}
+	code.SetBx(newRecPc, specIdx)
+	for j := 0; j < nPending; j++ {
+		p := pendingBuf[j]
+		if initIdx, ok := context.addRecordInit(specIdx, keys, p.slot, p.keyIdx); ok {
+			code.SetB(p.pc, initIdx)
+		} else {
+			// RecordInits saturated (512): rewrite 1-word OP_INITRECORD in place to OP_SETTABLEKS.
+			code.SetOpCode(p.pc, OP_SETTABLEKS)
+			code.SetB(p.pc, opRkAsk(p.keyIdx))
+		}
 	}
 	if shouldmove(ec, tablereg) {
 		code.AddABC(OP_MOVE, ec.reg, tablereg, 0, sline(ex))
@@ -2488,6 +2605,15 @@ func patchCode(context *funcContext) { // {{{
 				if top := a + int(context.Proto.recordSpecs[bx].shape.depth); top > maxreg {
 					maxreg = top
 				}
+			}
+		case OP_INITRECORD:
+			a := opGetArgA(inst)
+			if a > maxreg {
+				maxreg = a
+			}
+			c := opGetArgC(inst)
+			if !opIsK(c) && c > maxreg {
+				maxreg = c
 			}
 		case OP_JMP: // jump to jump optimization
 			distance := 0

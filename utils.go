@@ -171,7 +171,13 @@ func isGoroutineSafe(lv LValue) bool {
 	case *LFunction, *LUserData, *LState:
 		return false
 	case *LTable:
-		return v.Metatable == LNil
+		if v.Metatable == nil || v.Metatable == LNil {
+			return true
+		}
+		if mt, ok := v.Metatable.(*LTable); ok && mt == nil {
+			return true
+		}
+		return false
 	default:
 		return true
 	}

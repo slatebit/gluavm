@@ -168,11 +168,16 @@ type LTable struct {
 	hashUsed     uint32
 	intHashCount uint32
 	nomm         uint8
+	flags        uint8
 
 	removedHigh int
 	ver         uint64
 	icID        uint64
 }
+
+const (
+	tableFlagEverDict uint8 = 1 << 0 // permanently set once a table allocates Dictionary nodes
+)
 
 func (tb *LTable) String() string   { return fmt.Sprintf("table: %p", tb) }
 func (tb *LTable) Type() LValueType { return LTTable }
@@ -199,22 +204,39 @@ type Global struct {
 	builtinMts [9]LValue
 	extMts     map[LValueType]LValue
 	tempFiles  []*os.File
+	shapePool  *shapePool
 	gccount    int32
 }
 
 const (
-	icFlagShape  uint32 = 1 << 31
-	icBitToggle  uint32 = 1 << 12 // toggles 2-way Shape IC victim slot on 3+ polymorphism
-	icSlotMask   uint32 = 0x3f    // 6 bits: 0..63
-	icSlot1Shift        = 6
+	icFlagShape      uint32 = 1 << 31
+	icFlagTransition uint32 = 1 << 30
+	icModeMask       uint32 = icFlagShape | icFlagTransition
+
+	icBitToggle   uint32 = 1 << 12 // toggles 2-way Shape IC victim slot on 3+ polymorphism
+	icSlotMask    uint32 = 0x3f    // 6 bits: 0..31 live/own-nil slot; 63 = icSlotMissing
+	icSlot1Shift         = 6
+	icSlotMissing uint32 = 63 // read-only sentinel: key structurally absent from shape
+
+	// Shape-mode-only metadata bits in [16:13] (invisible to mainLoop hits and Dict mode).
+	icShapeTransShift        = 13
+	icShapeTransMask  uint32 = 3 << icShapeTransShift // [14:13]: 2-bit transition pressure counter
+	icShapeTransStep  uint32 = 1 << icShapeTransShift
+	icWay0LowPrio     uint32 = 1 << 15 // way 0 installed by a nil/missing read
+	icWay1LowPrio     uint32 = 1 << 16 // way 1 installed by a nil/missing read
+
+	icTransIdxShift        = 6
+	icTransIdxMask  uint32 = 0xfff // 12 bits [17:6]: 1..4095 index into shapePool.nodes
+
+	icColdWarmupThreshold uint8 = 4 // defer 8 KiB private IC alloc on cold missing/transition misses
 )
 
 type fieldIC struct {
 	protoID uint64
-	a       uint64 // Dictionary: tb.icID; Shape: shapeID[0] (non-zero)
-	b       uint64 // Dictionary: tb.ver;  Shape: shapeID[1] (0 when 1-way)
+	a       uint64 // Dict: tb.icID; Shape: shapeID[0]; Transition: fromShapeID
+	b       uint64 // Dict: tb.ver;  Shape: shapeID[1]; Transition: toShapeID
 	pc      uint32
-	data    uint32 // bit31=0: dict slot (< 1<<31); bit31=1: [5:0]=slot0, [11:6]=slot1
+	data    uint32 // 00: raw Dict slot (<1<<30); 10: Shape 2-way; 01: [17:6]=toIdx, [5:0]=newSlot
 }
 
 const fieldICSize = 256
@@ -251,8 +273,9 @@ type LState struct {
 	stack        *callFrameStack
 	currentFrame *callFrame
 	wrapped      bool
-	uvcache      *Upvalue
 	hasErrorFunc bool
+	icWarmup     uint8
+	uvcache      *Upvalue
 	pcallDepth   int
 	cCallDepth   int
 	ctx          context.Context

@@ -532,3 +532,241 @@ func BenchmarkVM_RecordConst(b *testing.B) {
 		end
 	`, nil)
 }
+
+func BenchmarkVM_ShapeMissingField(b *testing.B) {
+	runBenchLua(b, `
+		local items = {
+			{ x = 1, y = 2, z = 3, w = 4 },
+			{ a = 1, b = 2, c = 3, d = 4 },
+		}
+		function run()
+			local s = 0
+			for iter = 1, 1000 do
+				local o1 = items[1]
+				local o2 = items[2]
+				if o1.override then s = s + 1 end
+				if o2.override then s = s + 1 end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_ShapeOptionalNilRead(b *testing.B) {
+	runBenchLua(b, `
+		local ents = {
+			{ x = 1.0, y = 2.0, hp = 100, target = nil },
+			{ x = 3.0, y = 4.0, hp = 200, target = nil },
+			{ x = 5.0, y = 6.0, hp = 300, target = nil },
+			{ x = 7.0, y = 8.0, hp = 400, target = nil },
+		}
+		function run()
+			local s = 0
+			for iter = 1, 500 do
+				for i = 1, 4 do
+					local e = ents[i]
+					if e.target then s = s + 1 end
+					s = s + e.x
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_MissingFieldMixedPositive(b *testing.B) {
+	runBenchLua(b, `
+		local items = {
+			{ x = 1, a = 1 },
+			{ x = 2, b = 2 },
+			{ m = 3, c = 3 },
+			{ n = 4, d = 4 },
+		}
+		local function getX(o)
+			return o.x or 0
+		end
+		function run()
+			local s = 0
+			for iter = 1, 500 do
+				for i = 1, 4 do
+					s = s + getX(items[i])
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_RecordPartialConst(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				local t = { tag = "item", kind = 7, active = true, x = i, y = i + 1, z = i + 2 }
+				s = s + t.x + t.y + t.z + t.kind
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_PostConstructAddField(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				local t = { x = i, y = i + 1 }
+				t.z = i + 2
+				s = s + t.x + t.y + t.z
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_ImperativeTable3(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				local t = {}
+				t.x = i
+				t.y = i + 1
+				t.z = i + 2
+				s = s + t.x + t.y + t.z
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_ImperativeTable4(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				local t = {}
+				t.x = i
+				t.y = i + 1
+				t.z = i + 2
+				t.w = i + 3
+				s = s + t.x + t.y + t.z + t.w
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_ImperativeMultiInstanceRead(b *testing.B) {
+	runBenchLua(b, `
+		local items = {}
+		for i = 1, 64 do
+			local t = {}
+			t.x = i
+			t.y = i + 1
+			t.z = i + 2
+			items[i] = t
+		end
+		function run()
+			local s = 0
+			for iter = 1, 40 do
+				for i = 1, 64 do
+					local t = items[i]
+					s = s + t.x + t.y + t.z
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_ClosureAfterShapePool(b *testing.B) {
+	runBenchLua(b, `
+		local seed = {}
+		seed.x = 1
+		local function make(v)
+			return function()
+				return { x = v, y = 1 }
+			end
+		end
+		function run()
+			local last
+			for i = 1, 1000 do
+				last = make(i)
+			end
+			return last
+		end
+	`, nil)
+}
+
+func BenchmarkVM_TransitionMixedOverwrite(b *testing.B) {
+	runBenchLua(b, `
+		local function setX(o, v)
+			o.x = v
+		end
+		local existing = { x = 1 }
+		function run()
+			for i = 1, 500 do
+				setX(existing, i)
+				setX({}, i)
+			end
+			return existing.x
+		end
+	`, nil)
+}
+
+func BenchmarkVM_OwnNilMixedPositive(b *testing.B) {
+	runBenchLua(b, `
+		local items = {
+			{ x = 1 },
+			{ a = 1, x = 2 },
+			{ x = nil, b = 1 },
+			{ x = nil, c = 1 },
+		}
+		function run()
+			local s = 0
+			for iter = 1, 500 do
+				for j = 1, 4 do
+					s = s + (items[j].x or 0)
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_DictMixedMissing(b *testing.B) {
+	runBenchLua(b, `
+		local d = { [false] = true }
+		d.x = 1
+		local m = { a = 1, b = 2 }
+		local items = { d, m }
+		function run()
+			local s = 0
+			for iter = 1, 1000 do
+				for j = 1, 2 do
+					s = s + (items[j].x or 0)
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_TransitionAfterOverwrite(b *testing.B) {
+	runBenchLua(b, `
+		local function setZ(o, i)
+			o.z = i
+		end
+		setZ({ x = 1, y = 1, z = 1 }, 1)
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				local t = { x = i, y = i }
+				setZ(t, i)
+				s = s + t.z
+			end
+			return s
+		end
+	`, nil)
+}

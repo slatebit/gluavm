@@ -45,12 +45,14 @@ type FunctionProto struct {
 	DbgCalls           []DbgCall
 	DbgUpvalues        []string
 	RecordLayouts      []RecordLayout
+	RecordInits        []RecordInit
 
 	stringConstants []string
 	strConstHashes  []uint32
 	numConstants    []LNumber
 	kvals           []tvalue
 	recordSpecs     []recordSpec
+	recordInitSpecs []recordInitSpec
 	icID            uint64
 	cacheReady      uint32
 }
@@ -202,6 +204,10 @@ func (fp *FunctionProto) initConstCacheLocked(intern *shapeInterner) {
 	if len(fp.RecordLayouts) > 0 && len(fp.recordSpecs) != len(fp.RecordLayouts) {
 		fp.initRecordSpecs(intern)
 	}
+	if len(fp.RecordInits) > 0 && len(fp.recordInitSpecs) != len(fp.RecordInits) {
+		fp.initRecordInits()
+	}
+	fp.validateRecordInitsCode()
 	if fp.icID == 0 {
 		fp.icID = atomic.AddUint64(&globalProtoICID, 1)
 	}
