@@ -1,7 +1,6 @@
-<a href="docs/assets/gluavm.png"><img align="right" src="docs/assets/gluavm.svg" alt="gluavm logo" width="128" height="128"></a>
-
 # gluavm
 
+<a href="docs/assets/gluavm.png"><img align="right" src="docs/assets/gluavm.svg" alt="gluavm logo" width="96" height="96"></a>
 [![Go Reference](https://pkg.go.dev/badge/github.com/slatebit/gluavm.svg)](https://pkg.go.dev/github.com/slatebit/gluavm)
 [![CI](https://github.com/slatebit/gluavm/actions/workflows/test.yaml/badge.svg)](https://github.com/slatebit/gluavm/actions/workflows/test.yaml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
