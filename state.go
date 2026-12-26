@@ -1511,14 +1511,18 @@ func (ls *LState) Remove(index int) {
 
 /* object allocation {{{ */
 
-func (ls *LState) newTable(acap, hcap int) *LTable {
+func (ls *LState) nextTableICID() uint64 {
 	if ls.nextTableID >= ls.maxTableID {
 		end := atomic.AddUint64(&globalTableICID, 4096)
 		ls.nextTableID = end - 4096
 		ls.maxTableID = end
 	}
 	ls.nextTableID++
-	return newLTableWithID(acap, hcap, ls.nextTableID)
+	return ls.nextTableID
+}
+
+func (ls *LState) newTable(acap, hcap int) *LTable {
+	return newLTableWithID(acap, hcap, ls.nextTableICID())
 }
 
 func (ls *LState) NewTable() *LTable {
@@ -1543,6 +1547,9 @@ func (ls *LState) NewThread() (*LState, context.CancelFunc) {
 	return thread, f
 }
 
+// NewFunctionFromProto creates an LFunction bound to the current environment
+// from a compiled FunctionProto. When loading gob-deserialized prototypes,
+// each gob decode must populate a fresh zero-value FunctionProto.
 func (ls *LState) NewFunctionFromProto(proto *FunctionProto) *LFunction {
 	proto.ensureConstCache()
 	return newLFunctionL(proto, ls.Env, int(proto.NumUpvalues))

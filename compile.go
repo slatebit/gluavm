@@ -442,6 +442,9 @@ type funcContext struct {
 	labelPc         map[int]int
 	gotosCount      int
 	unresolvedGotos map[int]*gotoLabelDesc
+	shapeIntern     *shapeInterner
+	rootIntern      shapeInterner
+	recordLayoutMap map[string]int
 }
 
 func newFuncContext(sourcename string, parent *funcContext) *funcContext {
@@ -456,6 +459,11 @@ func newFuncContext(sourcename string, parent *funcContext) *funcContext {
 		labelPc:         map[int]int{},
 		gotosCount:      0,
 		unresolvedGotos: map[int]*gotoLabelDesc{},
+	}
+	if parent != nil {
+		fc.shapeIntern = parent.shapeIntern
+	} else {
+		fc.shapeIntern = &fc.rootIntern
 	}
 	fc.Blocks = []*codeBlock{fc.Block}
 	return fc
@@ -556,9 +564,18 @@ func (fc *funcContext) GetLabelPc(label int) int {
 
 func (fc *funcContext) ConstIndex(value LValue) int {
 	ctype := value.Type()
-	for i, lv := range fc.Proto.Constants {
-		if lv.Type() == ctype && lv == value {
-			return i
+	if ctype == LTNumber {
+		vbits := math.Float64bits(float64(value.(LNumber)))
+		for i, lv := range fc.Proto.Constants {
+			if lv.Type() == LTNumber && math.Float64bits(float64(lv.(LNumber))) == vbits {
+				return i
+			}
+		}
+	} else {
+		for i, lv := range fc.Proto.Constants {
+			if lv.Type() == ctype && lv == value {
+				return i
+			}
 		}
 	}
 	fc.Proto.Constants = append(fc.Proto.Constants, value)
@@ -1633,12 +1650,234 @@ func compileFunctionExpr(context *funcContext, funcexpr *ast.FunctionExpr, ec *e
 		context.Proto.numConstants = append(context.Proto.numConstants, nv)
 		context.Proto.kvals = append(context.Proto.kvals, valFromLValue(clv))
 	}
+	context.Proto.initRecordSpecs(context.shapeIntern)
 	patchCode(context)
 	context.Proto.icID = atomic.AddUint64(&globalProtoICID, 1)
 	context.Proto.cacheReady = 1
 } // }}}
 
+func recordConstValue(expr ast.Expr) (LValue, int, bool) {
+	switch e := expr.(type) {
+	case *ast.NilExpr:
+		return nil, recConstNil, true
+	case *ast.FalseExpr:
+		return nil, recConstFalse, true
+	case *ast.TrueExpr:
+		return nil, recConstTrue, true
+	case *ast.StringExpr:
+		return LString(e.Value), 0, true
+	case *ast.NumberExpr, *ast.UnaryMinusOpExpr, *ast.ArithmeticOpExpr:
+		folded := constFold(expr)
+		if num, ok := lnumberValue(folded); ok && !math.IsNaN(float64(num)) {
+			return num, 0, true
+		}
+	case *constLValueExpr:
+		switch v := e.Value.(type) {
+		case LString:
+			return v, 0, true
+		case LNumber:
+			if !math.IsNaN(float64(v)) {
+				return v, 0, true
+			}
+		}
+	}
+	return nil, 0, false
+}
+
+// recordValuePureNonReentrant returns (maxRegs, true) only when expr is
+// statically guaranteed not to invoke any Lua function or metamethod
+// (no __index, __add, __unm, __len, __concat, or global lookup).
+func recordValuePureNonReentrant(context *funcContext, expr ast.Expr, depth int) (int, bool) {
+	if depth > 16 {
+		return 0, false
+	}
+	switch e := expr.(type) {
+	case *ast.NilExpr, *ast.TrueExpr, *ast.FalseExpr, *ast.NumberExpr, *ast.StringExpr, *constLValueExpr:
+		return 1, true
+	case *ast.IdentExpr:
+		if getIdentRefType(context, context, e) == ecGlobal {
+			return 0, false
+		}
+		return 1, true
+	case *ast.TableExpr:
+		if len(e.Fields) == 0 {
+			return 1, true
+		}
+		return 0, false
+	case *ast.UnaryNotOpExpr:
+		c, ok := recordValuePureNonReentrant(context, e.Expr, depth+1)
+		if !ok {
+			return 0, false
+		}
+		return c + 1, true
+	case *ast.UnaryMinusOpExpr, *ast.ArithmeticOpExpr:
+		if _, _, ok := recordConstValue(expr); ok {
+			return 1, true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+func (fc *funcContext) addRecordLayout(mode RecordMode, keys []string, constIdxs []int) (int, bool) {
+	buf := recordLayoutDedupKey(fc.shapeIntern.buf, mode, keys, constIdxs)
+	fc.shapeIntern.buf = buf
+	if fc.recordLayoutMap != nil {
+		if idx, ok := fc.recordLayoutMap[string(buf)]; ok {
+			return idx, true
+		}
+	}
+	if len(fc.Proto.RecordLayouts) > opMaxArgBx {
+		return 0, false
+	}
+	layoutKeys := make([]string, len(keys))
+	copy(layoutKeys, keys)
+	var layoutConsts []int
+	if mode == recModeConst {
+		layoutConsts = make([]int, len(constIdxs))
+		copy(layoutConsts, constIdxs)
+	}
+	idx := len(fc.Proto.RecordLayouts)
+	fc.Proto.RecordLayouts = append(fc.Proto.RecordLayouts, RecordLayout{
+		Keys:      layoutKeys,
+		ConstIdxs: layoutConsts,
+		Mode:      mode,
+	})
+	if fc.recordLayoutMap == nil {
+		fc.recordLayoutMap = make(map[string]int, 8)
+	}
+	fc.recordLayoutMap[string(buf)] = idx
+	return idx, true
+}
+
+func tryCompileRecordTableExpr(context *funcContext, reg int, ex *ast.TableExpr, ec *expcontext) bool {
+	n := len(ex.Fields)
+	if n == 0 || n > maxRecordFields {
+		return false
+	}
+	var keysBuf [maxRecordFields]string
+	keys := keysBuf[:n]
+	for i, field := range ex.Fields {
+		if field.Key == nil {
+			return false
+		}
+		kex, ok := field.Key.(*ast.StringExpr)
+		if !ok || len(kex.Value) > maxRecordKeyLen {
+			return false
+		}
+		kv := kex.Value
+		for j := 0; j < i; j++ {
+			if keys[j] == kv {
+				return false
+			}
+		}
+		keys[i] = kv
+	}
+
+	// Path A: all-constant record literal -> single OP_NEWRECORD template copy.
+	var constVals [maxRecordFields]LValue
+	var constTags [maxRecordFields]int
+	allConst := true
+	for i, field := range ex.Fields {
+		lv, tag, ok := recordConstValue(field.Value)
+		if !ok {
+			allConst = false
+			break
+		}
+		constVals[i] = lv
+		constTags[i] = tag
+	}
+	if allConst {
+		tablereg := savereg(ec, reg)
+		if tablereg > opMaxArgsA {
+			return false
+		}
+		var constIdxsBuf [maxRecordFields]int
+		constIdxs := constIdxsBuf[:n]
+		for i := 0; i < n; i++ {
+			if constTags[i] < 0 {
+				constIdxs[i] = constTags[i]
+			} else {
+				constIdxs[i] = context.ConstIndex(constVals[i])
+			}
+		}
+		specIdx, ok := context.addRecordLayout(recModeConst, keys, constIdxs)
+		if !ok {
+			return false
+		}
+		context.Code.AddABx(OP_NEWRECORD, tablereg, specIdx, sline(ex))
+		return true
+	}
+
+	// Path B: strictly non-reentrant, small dynamic record literal -> batch OP_NEWRECORD.
+	// Capped at maxBatchRecordFields (8) so cold record literals do not bloat NumUsedRegisters.
+	batchOK := n <= maxBatchRecordFields
+	peakReg := reg + n
+	if batchOK {
+		for i, field := range ex.Fields {
+			cost, ok := recordValuePureNonReentrant(context, field.Value, 0)
+			if !ok {
+				batchOK = false
+				break
+			}
+			if p := reg + i + cost; p > peakReg {
+				peakReg = p
+			}
+		}
+	}
+	if batchOK && peakReg <= maxRegisters {
+		specIdx, ok := context.addRecordLayout(recModeBatch, keys, nil)
+		if !ok {
+			return false
+		}
+
+		tablereg := reg
+		valReg := reg + 1
+		for _, field := range ex.Fields {
+			compileExpr(context, valReg, field.Value, ecnone(0))
+			valReg++
+		}
+		context.Code.AddABx(OP_NEWRECORD, tablereg, specIdx, sline(ex))
+		if shouldmove(ec, tablereg) {
+			context.Code.AddABC(OP_MOVE, ec.reg, tablereg, 0, sline(ex))
+		}
+		return true
+	}
+
+	// Path B2: pre-allocate empty Shape table, then populate fields in exact source order
+	// with OP_SETTABLEKS. Preserves debug.getlocal visibility on any call/metamethod and
+	// uses the exact same register peak as OP_NEWTABLE.
+	tablereg := reg
+	if tablereg > opMaxArgsA {
+		return false
+	}
+	specIdx, ok := context.addRecordLayout(recModeEmpty, keys, nil)
+	if !ok {
+		return false
+	}
+	code := context.Code
+	code.AddABx(OP_NEWRECORD, tablereg, specIdx, sline(ex))
+	reg++
+	for _, field := range ex.Fields {
+		regorg := reg
+		b := reg
+		compileExprWithKMVPropagation(context, field.Key, &reg, &b)
+		c := reg
+		compileExprWithKMVPropagation(context, field.Value, &reg, &c)
+		code.AddABC(OP_SETTABLEKS, tablereg, b, c, sline(ex))
+		reg = regorg
+	}
+	if shouldmove(ec, tablereg) {
+		code.AddABC(OP_MOVE, ec.reg, tablereg, 0, sline(ex))
+	}
+	return true
+}
+
 func compileTableExpr(context *funcContext, reg int, ex *ast.TableExpr, ec *expcontext) { // {{{
+	if tryCompileRecordTableExpr(context, reg, ex, ec) {
+		return
+	}
 	code := context.Code
 	/*
 		tablereg := savereg(ec, reg)
@@ -2238,6 +2477,17 @@ func patchCode(context *funcContext) { // {{{
 		case OP_LOADNIL:
 			if reg := opGetArgB(inst); reg > maxreg {
 				maxreg = reg
+			}
+		case OP_NEWRECORD:
+			a := opGetArgA(inst)
+			bx := opGetArgBx(inst)
+			if a > maxreg {
+				maxreg = a
+			}
+			if bx < len(context.Proto.recordSpecs) && context.Proto.recordSpecs[bx].mode == recModeBatch {
+				if top := a + int(context.Proto.recordSpecs[bx].shape.depth); top > maxreg {
+					maxreg = top
+				}
 			}
 		case OP_JMP: // jump to jump optimization
 			distance := 0

@@ -412,7 +412,7 @@ func BenchmarkGoAPI_GoCallsLuaUnboxed(b *testing.B) {
 	_ = sum
 }
 
-// 10. Open-upvalue return microbenchmark
+// 10. Shape IC, record construction, and open-upvalue return microbenchmarks
 
 func BenchmarkVM_OpenUpvalueReturn(b *testing.B) {
 	runBenchLua(b, `
@@ -428,6 +428,105 @@ func BenchmarkVM_OpenUpvalueReturn(b *testing.B) {
 			local s = keep()
 			for i = 1, 2000 do
 				s = s + leaf(i, 1)
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_ShapeMonoInstances(b *testing.B) {
+	runBenchLua(b, `
+		local bodies = {
+			{ x = 1.0, y = 2.0, z = 3.0, vx = 0.1, vy = 0.2, vz = 0.3, mass = 1.0 },
+			{ x = 4.0, y = 5.0, z = 6.0, vx = 0.4, vy = 0.5, vz = 0.6, mass = 2.0 },
+			{ x = 7.0, y = 8.0, z = 9.0, vx = 0.7, vy = 0.8, vz = 0.9, mass = 3.0 },
+			{ x = 1.5, y = 2.5, z = 3.5, vx = 0.2, vy = 0.3, vz = 0.4, mass = 4.0 },
+			{ x = 4.5, y = 5.5, z = 6.5, vx = 0.5, vy = 0.6, vz = 0.7, mass = 5.0 },
+		}
+		function run()
+			local s = 0
+			for iter = 1, 400 do
+				for i = 1, 5 do
+					local b = bodies[i]
+					b.x = b.x + b.vx
+					b.y = b.y + b.vy
+					b.z = b.z + b.vz
+					s = s + b.x + b.y + b.z + b.mass
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_ShapePoly2(b *testing.B) {
+	runBenchLua(b, `
+		local items = {
+			{ x = 1.0, y = 2.0 },
+			{ a = 0, b = 0, x = 3.0, y = 4.0 },
+			{ x = 5.0, y = 6.0 },
+			{ a = 0, b = 0, x = 7.0, y = 8.0 },
+		}
+		function run()
+			local s = 0
+			for iter = 1, 500 do
+				for i = 1, 4 do
+					local it = items[i]
+					it.x = it.x + 1
+					s = s + it.x + it.y
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_ShapeOptionalNil(b *testing.B) {
+	runBenchLua(b, `
+		local ents = {
+			{ x = 1.0, y = 2.0, hp = 100, target = nil },
+			{ x = 3.0, y = 4.0, hp = 200, target = nil },
+			{ x = 5.0, y = 6.0, hp = 300, target = nil },
+			{ x = 7.0, y = 8.0, hp = 400, target = nil },
+		}
+		function run()
+			local s = 0
+			for iter = 1, 500 do
+				for i = 1, 4 do
+					local e = ents[i]
+					e.x = e.x + 1
+					e.y = e.y + 1
+					s = s + e.x + e.y + e.hp
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_ShapePairsMixed(b *testing.B) {
+	runBenchLua(b, `
+		local t = { a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8 }
+		for i = 1, 8 do t[i] = i end
+		function run()
+			local s = 0
+			for iter = 1, 200 do
+				for _, v in pairs(t) do
+					s = s + v
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_RecordConst(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				local t = { x = 1.0, y = 2.0, z = 3.0, tag = "item" }
+				s = s + t.x + t.y + t.z
 			end
 			return s
 		end

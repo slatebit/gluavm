@@ -405,6 +405,126 @@ func TestPropertyTableModelAndIteration(t *testing.T) {
 		model.checkExact(t, L, tb, universe, fmt.Sprintf("maxArr=%d final", maxArr))
 		L.Close()
 	}
+
+	// Also run the property test starting from a Shape-backed record table
+	// (with >8 fields exercising slotMap, initial nil slots exercising everLive,
+	// empty string key, and mixed array + dictionary degradation).
+	for _, maxArr := range []int{origMax, 16, 4} {
+		MaxArrayIndex = maxArr
+		L := NewState()
+		universe := makeKeyUniverse(L)
+		if err := L.DoString(`
+			__shape_prop_tbl = {
+				[""] = 1, a = 2, b = nil, c = 3,
+				k1 = 4, k2 = nil, k3 = 5, k4 = 6,
+				k5 = 7, k6 = 8, k7 = 9, k8 = 10,
+			}
+		`); err != nil {
+			t.Fatal(err)
+		}
+		tb := L.GetGlobal("__shape_prop_tbl").(*LTable)
+		if tb.record == nil {
+			t.Fatalf("expected __shape_prop_tbl to start in Shape mode")
+		}
+		model := newTableModel()
+		for k, v := range map[string]LNumber{
+			"": 1, "a": 2, "c": 3,
+			"k1": 4, "k3": 5, "k4": 6, "k5": 7, "k6": 8, "k7": 9, "k8": 10,
+		} {
+			model.set(LString(k), v)
+		}
+		rng := rand.New(rand.NewSource(int64(20261226 + maxArr)))
+
+		// Phase A (400 steps): stay strictly in Shape + dense array hybrid mode
+		// (only existing Shape string keys and bounded array indices) and assert
+		// tb.record != nil throughout.
+		shapeKeys := []LValue{
+			LString(""), LString("a"), LString("b"), LString("c"),
+			LString("k1"), LString("k2"), LString("k3"), LString("k4"),
+			LString("k5"), LString("k6"), LString("k7"), LString("k8"),
+		}
+		for i := 1; i <= 400; i++ {
+			op := byte(rng.Intn(12))
+			switch op % 4 {
+			case 0: // RawSet non-nil on existing shape key
+				k := shapeKeys[rng.Intn(len(shapeKeys))]
+				v := LNumber(i)
+				tb.RawSet(k, v)
+				model.set(k, v)
+			case 1: // RawSet nil (delete) on existing shape key
+				k := shapeKeys[rng.Intn(len(shapeKeys))]
+				tb.RawSet(k, LNil)
+				model.set(k, LNil)
+			case 2: // Dense array write/append within maxArr
+				arrLimit := 4
+				if maxArr <= arrLimit {
+					arrLimit = maxArr - 1
+				}
+				if arrLimit < 1 {
+					arrLimit = 1
+				}
+				idx := 1 + rng.Intn(arrLimit)
+				var v LValue = LNumber(i)
+				if rng.Intn(3) == 0 {
+					v = LNil
+				}
+				tb.RawSetInt(idx, v)
+				model.set(LNumber(idx), v)
+			case 3: // Remove / Append (guarded against exceeding maxArr)
+				if rng.Intn(2) == 0 && tb.Len() > 0 {
+					n := tb.Len()
+					pos := 1 + rng.Intn(n)
+					tb.Remove(pos)
+					for p := pos; p < n; p++ {
+						model.set(LNumber(p), model.get(LNumber(p+1)))
+					}
+					model.set(LNumber(n), LNil)
+				} else if tb.Len()+1 < maxArr {
+					n := tb.Len()
+					v := LNumber(i)
+					tb.Append(v)
+					model.set(LNumber(n+1), v)
+				}
+			}
+			if tb.record == nil {
+				t.Fatalf("shape phase A maxArr=%d step=%d: unexpectedly degraded to dictionary", maxArr, i)
+			}
+			if i%25 == 0 {
+				model.checkExact(t, L, tb, universe, fmt.Sprintf("shapeA maxArr=%d step=%d", maxArr, i))
+			}
+			if i%100 == 0 {
+				mode := (i / 100) % 4
+				verifyPairsWithInLoopMutation(t, L, tb, model, mode, fmt.Sprintf("shapeA maxArr=%d step=%d", maxArr, i))
+				if tb.record == nil {
+					t.Fatalf("shape phase A maxArr=%d post-iter step=%d: unexpectedly degraded to dictionary", maxArr, i)
+				}
+				model.checkExact(t, L, tb, universe, fmt.Sprintf("shapeA maxArr=%d post-iter step=%d", maxArr, i))
+			}
+		}
+
+		// Phase B (600 steps): explicitly trigger toDictionary() via unknown key,
+		// then exercise the full key universe including sparse ints and non-strings.
+		tb.RawSetString("trigger_dict_key", LNumber(9999))
+		model.set(LString("trigger_dict_key"), LNumber(9999))
+		if tb.record != nil {
+			t.Fatalf("shape phase B maxArr=%d: expected degradation to dictionary", maxArr)
+		}
+		for i := 401; i <= 1000; i++ {
+			op := byte(rng.Intn(12))
+			keyIdx := rng.Intn(len(universe))
+			runTableOp(tb, model, universe, op, keyIdx, i)
+			if i%25 == 0 {
+				model.checkExact(t, L, tb, universe, fmt.Sprintf("shapeB maxArr=%d step=%d", maxArr, i))
+			}
+			if i%100 == 0 {
+				mode := (i / 100) % 4
+				verifyPairsWithInLoopMutation(t, L, tb, model, mode, fmt.Sprintf("shapeB maxArr=%d step=%d", maxArr, i))
+				model.checkExact(t, L, tb, universe, fmt.Sprintf("shapeB maxArr=%d post-iter step=%d", maxArr, i))
+			}
+		}
+		model.checkExact(t, L, tb, universe, fmt.Sprintf("shape maxArr=%d final", maxArr))
+		L.Close()
+	}
 }
 
 func TestPropertyParallelAssignAndFastPaths(t *testing.T) {
@@ -705,8 +825,20 @@ func FuzzTableOps(f *testing.F) {
 		defer L.Close()
 
 		universe := makeKeyUniverse(L)
-		tb := L.NewTable()
+		var tb *LTable
 		model := newTableModel()
+		if data[0]%2 == 1 {
+			if err := L.DoString(`__fuzz_shape = { a = 1, b = nil, c = 2, k1 = 3, k2 = 4 }`); err != nil {
+				t.Fatal(err)
+			}
+			tb = L.GetGlobal("__fuzz_shape").(*LTable)
+			model.set(LString("a"), LNumber(1))
+			model.set(LString("c"), LNumber(2))
+			model.set(LString("k1"), LNumber(3))
+			model.set(LString("k2"), LNumber(4))
+		} else {
+			tb = L.NewTable()
+		}
 
 		for i := 0; i+1 < len(data); i += 2 {
 			op := data[i]

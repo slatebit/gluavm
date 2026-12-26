@@ -160,16 +160,18 @@ type hashNode struct {
 type LTable struct {
 	Metatable LValue
 
-	array        []tvalue
-	nodes        []hashNode
-	hashMask     uint32
+	array  []tvalue
+	nodes  []hashNode
+	record *shapeStorage
+
 	hashCount    uint32
 	hashUsed     uint32
 	intHashCount uint32
-	removedHigh  int
-	ver          uint64
-	icID         uint64
 	nomm         uint8
+
+	removedHigh int
+	ver         uint64
+	icID        uint64
 }
 
 func (tb *LTable) String() string   { return fmt.Sprintf("table: %p", tb) }
@@ -200,12 +202,19 @@ type Global struct {
 	gccount    int32
 }
 
+const (
+	icFlagShape  uint32 = 1 << 31
+	icBitToggle  uint32 = 1 << 12 // toggles 2-way Shape IC victim slot on 3+ polymorphism
+	icSlotMask   uint32 = 0x3f    // 6 bits: 0..63
+	icSlot1Shift        = 6
+)
+
 type fieldIC struct {
-	tbID    uint64
-	ver     uint64
 	protoID uint64
+	a       uint64 // Dictionary: tb.icID; Shape: shapeID[0] (non-zero)
+	b       uint64 // Dictionary: tb.ver;  Shape: shapeID[1] (0 when 1-way)
 	pc      uint32
-	slot    uint32
+	data    uint32 // bit31=0: dict slot (< 1<<31); bit31=1: [5:0]=slot0, [11:6]=slot1
 }
 
 const fieldICSize = 256
@@ -218,6 +227,7 @@ var emptyFieldIC [fieldICSize]fieldIC
 const (
 	iterSecArray uint8 = 0
 	iterSecHash  uint8 = 1
+	iterSecShape uint8 = 2
 )
 
 type iterCursor struct {

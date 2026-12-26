@@ -110,8 +110,9 @@ const (
 	OP_LEVN      /* A B C   if ((R(B) <= numConsts[C]) ~= A) then pc++    */
 	OP_GETTABLEI /* A B C   R(A) := R(B)[C] (1 <= C <= 255)               */
 	OP_SETTABLEI /* A B C   R(A)[B] := RK(C) (1 <= B <= 255)              */
+	OP_NEWRECORD /* A Bx    R(A) := new record table(RecordLayouts[Bx])   */
 )
-const opCodeMax = OP_SETTABLEI
+const opCodeMax = OP_NEWRECORD
 
 type opArgMode int
 
@@ -194,6 +195,7 @@ var opProps = []opProp{
 	opProp{"LEVN", true, false, opArgModeR, opArgModeK, opTypeABC},
 	opProp{"GETTABLEI", false, true, opArgModeR, opArgModeU, opTypeABC},
 	opProp{"SETTABLEI", false, false, opArgModeU, opArgModeK, opTypeABC},
+	opProp{"NEWRECORD", false, true, opArgModeU, opArgModeN, opTypeABx},
 }
 
 func opGetOpCode(inst uint32) int {
@@ -416,6 +418,8 @@ func opToString(inst uint32) string {
 		buf += fmt.Sprintf("; R(%v) := R(%v)[%v]", arga, argb, argc)
 	case OP_SETTABLEI:
 		buf += fmt.Sprintf("; R(%v)[%v] := RK(%v)", arga, argb, argc)
+	case OP_NEWRECORD:
+		buf += fmt.Sprintf("; R(%v) := record(layout=%v)", arga, argbx)
 	}
 	return buf
 }
