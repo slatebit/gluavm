@@ -411,3 +411,25 @@ func BenchmarkGoAPI_GoCallsLuaUnboxed(b *testing.B) {
 	}
 	_ = sum
 }
+
+// 10. Open-upvalue return microbenchmark
+
+func BenchmarkVM_OpenUpvalueReturn(b *testing.B) {
+	runBenchLua(b, `
+		local function leaf(a, b)
+			return a + b
+		end
+		function run()
+			local u1, u2, u3, u4, u5, u6, u7, u8 = 1, 2, 3, 4, 5, 6, 7, 8
+			local u9, u10, u11, u12, u13, u14, u15, u16 = 9, 10, 11, 12, 13, 14, 15, 16
+			local function keep()
+				return u1+u2+u3+u4+u5+u6+u7+u8+u9+u10+u11+u12+u13+u14+u15+u16
+			end
+			local s = keep()
+			for i = 1, 2000 do
+				s = s + leaf(i, 1)
+			end
+			return s
+		end
+	`, nil)
+}

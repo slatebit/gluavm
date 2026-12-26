@@ -88,6 +88,7 @@ func (uv *Upvalue) Close() {
 	value := uv.valueV()
 	uv.closed = true
 	uv.value = value
+	uv.reg = nil
 }
 
 func (uv *Upvalue) IsClosed() bool {

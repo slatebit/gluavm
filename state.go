@@ -798,46 +798,35 @@ func (ls *LState) rkString(idx int) string {
 	return ls.reg.array[ls.currentFrame.LocalBase+idx].str()
 }
 
+// closeUpvalues closes all open upvalues at or above stack slot idx.
+// ls.uvcache is kept sorted in descending order of uv.index, so frames without
+// open upvalues return in O(1) on the first comparison.
 func (ls *LState) closeUpvalues(idx int) { // +inline-start
-	if ls.uvcache != nil {
-		var prev *Upvalue
-		for uv := ls.uvcache; uv != nil; uv = uv.next {
-			if uv.index >= idx {
-				if prev != nil {
-					prev.next = nil
-				} else {
-					ls.uvcache = nil
-				}
-				uv.Close()
-			}
-			prev = uv
-		}
+	for uv := ls.uvcache; uv != nil && uv.index >= idx; uv = ls.uvcache {
+		ls.uvcache = uv.next
+		uv.next = nil
+		uv.Close()
 	}
 } // +inline-end
 
 func (ls *LState) findUpvalue(idx int) *Upvalue {
 	var prev *Upvalue
 	var next *Upvalue
-	if ls.uvcache != nil {
-		for uv := ls.uvcache; uv != nil; uv = uv.next {
-			if uv.index == idx {
-				return uv
-			}
-			if uv.index > idx {
-				next = uv
-				break
-			}
-			prev = uv
+	for uv := ls.uvcache; uv != nil; uv = uv.next {
+		if uv.index == idx {
+			return uv
 		}
+		if uv.index < idx {
+			next = uv
+			break
+		}
+		prev = uv
 	}
-	uv := &Upvalue{reg: ls.reg, index: idx, closed: false}
+	uv := &Upvalue{reg: ls.reg, index: idx, closed: false, next: next}
 	if prev != nil {
 		prev.next = uv
 	} else {
 		ls.uvcache = uv
-	}
-	if next != nil {
-		uv.next = next
 	}
 	return uv
 }

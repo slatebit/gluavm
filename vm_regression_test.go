@@ -800,3 +800,121 @@ func TestFastFuncAndContextCancellation(t *testing.T) {
 		L.Close()
 	}
 }
+
+func TestCloseUpvaluesDescendingAndGC(t *testing.T) {
+	// 1. Verify descending uvcache ordering, shared captures, partial close, tailcalls,
+	// pcall unwind, and coroutine upvalues.
+	{
+		L := NewState()
+		defer L.Close()
+		L.SetGlobal("check_uv_desc", L.NewFunction(func(L *LState) int {
+			prev := int(^uint(0) >> 1)
+			count := 0
+			for uv := L.uvcache; uv != nil; uv = uv.next {
+				if uv.index >= prev {
+					L.RaiseError("uvcache not strictly descending: prev=%d cur=%d", prev, uv.index)
+				}
+				if uv.closed || uv.reg == nil {
+					L.RaiseError("closed upvalue still in uvcache")
+				}
+				prev = uv.index
+				count++
+			}
+			L.Push(LNumber(count))
+			return 1
+		}))
+		err := L.DoString(`
+			local a, b, c = 1, 2, 3
+			local fa = function() a = a + 1; return a end
+			local fc = function() c = c + 10; return c end
+			local fb = function() b = b + 100; return b end
+			local fa2 = function() return a end
+			assert(check_uv_desc() == 3)
+
+			local inner_get, inner_set
+			do
+				local x, y = 10, 20
+				inner_get = function() return x, y, a, b, c end
+				inner_set = function(dx, dy) x = x + dx; y = y + dy end
+				assert(check_uv_desc() == 5)
+			end
+			assert(check_uv_desc() == 3)
+
+			inner_set(5, 7)
+			local vx, vy, va, vb, vc = inner_get()
+			assert(vx == 15 and vy == 27 and va == 1 and vb == 2 and vc == 3)
+			assert(fa() == 2 and fa2() == 2)
+			assert(fb() == 102 and fc() == 13)
+
+			local function tail_helper(n, f)
+				if n <= 0 then return f() end
+				local tmp = n
+				local g = function() return tmp + f() end
+				return tail_helper(n - 1, g)
+			end
+			assert(tail_helper(5, function() return 0 end) == 15)
+			-- a, b, c, and recursive tail_helper are open in the main chunk.
+			assert(check_uv_desc() == 4)
+
+			local captured
+			local ok = pcall(function()
+				local z = 42
+				captured = function() return z end
+				-- a, b, c, tail_helper, captured, z
+				assert(check_uv_desc() == 6)
+				error("boom")
+			end)
+			assert(not ok)
+			assert(captured() == 42)
+			-- z was closed on pcall unwind; a, b, c, tail_helper, captured remain open.
+			assert(check_uv_desc() == 5)
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2. Verify closed upvalues detach uv.reg so dead coroutine registries can be GC'd
+	// even while the returned closure and main LState remain alive.
+	{
+		L := NewState()
+		defer L.Close()
+		var arrFreed atomic.Int32
+		var retained *LFunction
+		func() {
+			co, _ := L.NewThread()
+			runtime.SetFinalizer(&co.reg.array[0], func(*tvalue) {
+				arrFreed.Store(1)
+			})
+			fn, err := co.LoadString(`
+				local x = 123
+				local function f() return x end
+				return f
+			`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err, vals := L.Resume(co, fn)
+			if err != nil || st != ResumeOK || len(vals) != 1 {
+				t.Fatalf("unexpected resume: st=%v err=%v vals=%v", st, err, vals)
+			}
+			retained = vals[0].(*LFunction)
+			if retained.Upvalues[0].reg != nil {
+				t.Fatalf("expected closed upvalue to detach uv.reg")
+			}
+			if !retained.Upvalues[0].IsClosed() || retained.Upvalues[0].Value() != LNumber(123) {
+				t.Fatalf("unexpected closed upvalue state: closed=%v val=%v", retained.Upvalues[0].IsClosed(), retained.Upvalues[0].Value())
+			}
+		}()
+
+		for i := 0; i < 20 && arrFreed.Load() == 0; i++ {
+			runtime.GC()
+			runtime.Gosched()
+			time.Sleep(5 * time.Millisecond)
+		}
+		runtime.KeepAlive(retained)
+		if arrFreed.Load() == 0 {
+			t.Fatalf("closed upvalue retained dead coroutine registry backing array across Go GC")
+		}
+	}
+}

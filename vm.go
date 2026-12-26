@@ -850,7 +850,7 @@ func mainLoop(L *LState, baseSp int) {
 			}
 			lv := regArr[RA]
 			cf.Pc = pc
-			if L.uvcache != nil {
+			if L.uvcache != nil && L.uvcache.index >= lbase {
 				L.closeUpvalues(lbase)
 			}
 			if lv.isFunction() {
@@ -919,7 +919,7 @@ func mainLoop(L *LState, baseSp int) {
 			A := int(inst>>18) & 0xff
 			B := int(inst & 0x1ff)
 			RA := lbase + A
-			if L.uvcache != nil {
+			if L.uvcache != nil && L.uvcache.index >= lbase {
 				L.closeUpvalues(lbase)
 			}
 			if L.Parent != nil && stack.sp == 1 {
@@ -1182,8 +1182,9 @@ func mainLoop(L *LState, baseSp int) {
 			opSetListSlowV(reg, regArr, proto, lbase, lbase+A, B, C)
 
 		case OP_CLOSE:
-			if L.uvcache != nil {
-				L.closeUpvalues(lbase + int(inst>>18)&0xff)
+			closeIdx := lbase + int(inst>>18)&0xff
+			if L.uvcache != nil && L.uvcache.index >= closeIdx {
+				L.closeUpvalues(closeIdx)
 			}
 
 		case OP_CLOSURE:
