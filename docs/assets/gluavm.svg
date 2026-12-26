@@ -1,28 +1,38 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-17 30 1254 1254" role="img" aria-labelledby="title">
-  <title id="title">gluavm — high-performance Lua interpreter</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">gluavm — Lua virtual machine written in Go</title>
+  <desc id="desc">A cyan crescent folds into a blue G beneath a small moon.</desc>
   <defs>
-    <linearGradient id="planet" x1="23%" y1="5%" x2="75%" y2="93%">
-      <stop stop-color="#003ff5"/>
-      <stop offset=".38" stop-color="#0012bc"/>
-      <stop offset=".66" stop-color="#00048b"/>
-      <stop offset="1" stop-color="#00079e"/>
+    <linearGradient id="crescent" x1="5%" y1="40%" x2="96%" y2="50%">
+      <stop stop-color="#09e5ea"/>
+      <stop offset=".5" stop-color="#00b9e3"/>
+      <stop offset="1" stop-color="#0272ea"/>
     </linearGradient>
-    <linearGradient id="satellite" x1="25%" y1="0" x2="75%" y2="100%">
-      <stop stop-color="#0015d1"/>
-      <stop offset="1" stop-color="#0009ad"/>
+    <linearGradient id="fold" x1="10%" y1="0%" x2="90%" y2="100%">
+      <stop stop-color="#264af1"/>
+      <stop offset="1" stop-color="#1118a7"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0%" y1="0%" x2="65%" y2="100%">
+      <stop stop-color="#00c8e6"/>
+      <stop offset=".5" stop-color="#0082e0"/>
+      <stop offset="1" stop-color="#2036cf"/>
+    </linearGradient>
+    <linearGradient id="moon" x1="26%" y1="0%" x2="74%" y2="98%">
+      <stop stop-color="#16e9f3"/>
+      <stop offset=".5" stop-color="#00a6e4"/>
+      <stop offset="1" stop-color="#0e44cf"/>
+    </linearGradient>
+    <linearGradient id="shade" x1="15%" y1="0%" x2="77%" y2="100%">
+      <stop stop-color="#2794ff"/>
+      <stop offset=".5" stop-color="#264af1"/>
+      <stop offset="1" stop-color="#1118a7"/>
     </linearGradient>
   </defs>
-  <circle cx="610" cy="657" r="556" fill="url(#planet)"/>
-  <circle cx="1056" cy="180" r="69" fill="url(#satellite)"/>
-  <circle cx="877" cy="349" r="85" fill="#fff"/>
 
-  <!-- Lua -->
-  <g fill="#fff">
-    <path d="M266 439H359L280 706H436L412 792H163Z"/>
-    <path d="M498 524H587L546 666C534 708 547 724 585 724Q631 724 642 683L686 524H781L704 792H617L623 768Q583 798 529 798C458 798 433 759 454 682Z"/>
-    <path fill-rule="evenodd" d="M821 535Q872 515 936 515C1035 515 1070 548 1045 635L1004 776L923 782L924 759Q878 794 819 794C760 794 733 760 749 702C767 638 815 619 920 619H957C966 589 952 580 905 580Q850 580 799 598ZM943 675H916C863 675 833 684 833 713Q833 735 869 735C906 735 931 715 943 675Z"/>
-  </g>
+  <!-- The lower fold extends under both faces to keep the joins opaque. -->
+  <path fill="url(#fold)" d="M34.5 184.02A109 109 0 0 0 202 208.03L210 161L186 146C175.85 158.47 162.84 166.06 149.14 169.24L99 188Z"/>
+  <path fill="url(#crescent)" d="M160 23.8A109 109 0 0 0 34.5 184.02C56 220 111 217 149.14 169.24C115.61 177.02 77.94 158.34 68 120C55 70 94 17 160 23.8Z"/>
+  <path fill="url(#bar)" d="M234.96 107H126L115 146H186L202 208.03A109 109 0 0 0 234.96 107Z"/>
 
-  <!-- Orbit -->
-  <path fill="#00f8ff" d="M213 889C138 945 150 991 288 980C512 962 831 890 987 829L964 795L1104 833L974 940L997 883C792 957 437 1005 278 1005C154 1005 103 962 213 889Z"/>
+  <circle cx="191" cy="61" r="29" fill="url(#moon)"/>
+  <path fill="url(#shade)" d="M183.75 32.92A29 29 0 1 0 219.08 68.25A25.375 25.375 0 0 1 183.75 32.92Z"/>
 </svg>
