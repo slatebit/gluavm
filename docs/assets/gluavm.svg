@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-17 30 1254 1254" role="img" aria-labelledby="title">
+  <title id="title">gluavm — high-performance Lua interpreter</title>
+  <defs>
+    <linearGradient id="planet" x1="23%" y1="5%" x2="75%" y2="93%">
+      <stop stop-color="#003ff5"/>
+      <stop offset=".38" stop-color="#0012bc"/>
+      <stop offset=".66" stop-color="#00048b"/>
+      <stop offset="1" stop-color="#00079e"/>
+    </linearGradient>
+    <linearGradient id="satellite" x1="25%" y1="0" x2="75%" y2="100%">
+      <stop stop-color="#0015d1"/>
+      <stop offset="1" stop-color="#0009ad"/>
+    </linearGradient>
+  </defs>
+  <circle cx="610" cy="657" r="556" fill="url(#planet)"/>
+  <circle cx="1056" cy="180" r="69" fill="url(#satellite)"/>
+  <circle cx="877" cy="349" r="85" fill="#fff"/>
+
+  <!-- Lua -->
+  <g fill="#fff">
+    <path d="M266 439H359L280 706H436L412 792H163Z"/>
+    <path d="M498 524H587L546 666C534 708 547 724 585 724Q631 724 642 683L686 524H781L704 792H617L623 768Q583 798 529 798C458 798 433 759 454 682Z"/>
+    <path fill-rule="evenodd" d="M821 535Q872 515 936 515C1035 515 1070 548 1045 635L1004 776L923 782L924 759Q878 794 819 794C760 794 733 760 749 702C767 638 815 619 920 619H957C966 589 952 580 905 580Q850 580 799 598ZM943 675H916C863 675 833 684 833 713Q833 735 869 735C906 735 931 715 943 675Z"/>
+  </g>
+
+  <!-- Orbit -->
+  <path fill="#00f8ff" d="M213 889C138 945 150 991 288 980C512 962 831 890 987 829L964 795L1104 833L974 940L997 883C792 957 437 1005 278 1005C154 1005 103 962 213 889Z"/>
+</svg>
