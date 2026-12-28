@@ -2,11 +2,15 @@ package lua
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -26,13 +30,63 @@ var ioFuncs = map[string]LGFunction{
 
 const lFileClass = "FILE*"
 
+type flushableWriter interface {
+	io.Writer
+	Flush() error
+}
+
+type lineBufferedWriter struct {
+	bw *bufio.Writer
+}
+
+func newLineBufferedWriter(w io.Writer, size int) *lineBufferedWriter {
+	return &lineBufferedWriter{bw: bufio.NewWriterSize(w, size)}
+}
+
+func (lw *lineBufferedWriter) Write(p []byte) (int, error) {
+	n, err := lw.bw.Write(p)
+	if err != nil {
+		return n, err
+	}
+	if bytes.IndexByte(p[:n], '\n') >= 0 {
+		if ferr := lw.bw.Flush(); ferr != nil {
+			return n, ferr
+		}
+	}
+	return n, nil
+}
+
+func (lw *lineBufferedWriter) WriteString(s string) (int, error) {
+	n, err := lw.bw.WriteString(s)
+	if err != nil {
+		return n, err
+	}
+	if strings.IndexByte(s[:n], '\n') >= 0 {
+		if ferr := lw.bw.Flush(); ferr != nil {
+			return n, ferr
+		}
+	}
+	return n, nil
+}
+
+func (lw *lineBufferedWriter) Flush() error {
+	return lw.bw.Flush()
+}
+
 type lFile struct {
-	fp     *os.File
-	pp     *exec.Cmd
-	writer io.Writer
-	reader *bufio.Reader
-	stdout io.ReadCloser
-	closed bool
+	fp        *os.File
+	pp        *exec.Cmd
+	kind      lFileType
+	rawName   string
+	name      string
+	tempPath  string
+	rawWriter io.Writer
+	pipeStdin io.WriteCloser
+	writer    io.Writer
+	reader    *bufio.Reader
+	stdout    io.ReadCloser
+	closed    bool
+	numBuf    [64]byte
 }
 
 type lFileType int
@@ -46,10 +100,11 @@ const fileDefOutIndex = 1
 const fileDefInIndex = 2
 const fileDefaultWriteBuffer = 4096
 const fileDefaultReadBuffer = 4096
+const fileMaxWriteBuffer = 1 << 20
 
 func checkFile(L *LState) *lFile {
 	ud := L.CheckUserData(1)
-	if file, ok := ud.Value.(*lFile); ok {
+	if file, ok := ud.Value.(*lFile); ok && file != nil {
 		return file
 	}
 	L.ArgError(1, "file expected")
@@ -71,9 +126,14 @@ func newFile(L *LState, file *os.File, path string, flag int, perm os.FileMode, 
 			return nil, err
 		}
 	}
-	lfile := &lFile{fp: file, pp: nil, writer: nil, reader: nil, stdout: nil, closed: false}
+	lfile := &lFile{
+		fp:      file,
+		kind:    lFileFile,
+		rawName: file.Name(),
+	}
 	ud.Value = lfile
 	if writable {
+		lfile.rawWriter = file
 		lfile.writer = file
 	}
 	if readable {
@@ -83,26 +143,57 @@ func newFile(L *LState, file *os.File, path string, flag int, perm os.FileMode, 
 	return ud, nil
 }
 
+func newNilStdFile(L *LState, name string) *LUserData {
+	ud := L.NewUserData()
+	ud.Value = &lFile{
+		kind:    lFileFile,
+		rawName: name,
+	}
+	L.SetMetatable(ud, L.GetTypeMetatable(lFileClass))
+	return ud
+}
+
 func newProcess(L *LState, cmd string, writable, readable bool) (*LUserData, error) {
 	ud := L.NewUserData()
 	c, args := popenArgs(cmd)
 	pp := exec.Command(c, args...)
-	lfile := &lFile{fp: nil, pp: pp, writer: nil, reader: nil, stdout: nil, closed: false}
+	lfile := &lFile{
+		pp:      pp,
+		kind:    lFileProcess,
+		rawName: pp.Path,
+	}
 	ud.Value = lfile
 
 	var err error
 	if writable {
-		lfile.writer, err = pp.StdinPipe()
+		var pipe io.WriteCloser
+		pipe, err = pp.StdinPipe()
+		if err != nil {
+			return nil, err
+		}
+		lfile.pipeStdin = pipe
+		lfile.rawWriter = pipe
+		lfile.writer = pipe
 	}
 	if readable {
-		lfile.stdout, err = pp.StdoutPipe()
-		lfile.reader = bufio.NewReaderSize(lfile.stdout, fileDefaultReadBuffer)
+		var pipe io.ReadCloser
+		pipe, err = pp.StdoutPipe()
+		if err != nil {
+			if lfile.pipeStdin != nil {
+				lfile.pipeStdin.Close()
+			}
+			return nil, err
+		}
+		lfile.stdout = pipe
+		lfile.reader = bufio.NewReaderSize(pipe, fileDefaultReadBuffer)
 	}
-	if err != nil {
-		return nil, err
-	}
-	err = pp.Start()
-	if err != nil {
+	if err = pp.Start(); err != nil {
+		if lfile.pipeStdin != nil {
+			lfile.pipeStdin.Close()
+		}
+		if lfile.stdout != nil {
+			lfile.stdout.Close()
+		}
 		return nil, err
 	}
 
@@ -111,39 +202,79 @@ func newProcess(L *LState, cmd string, writable, readable bool) (*LUserData, err
 }
 
 func (file *lFile) Type() lFileType {
-	if file.fp == nil {
-		return lFileProcess
-	}
-	return lFileFile
+	return file.kind
 }
 
 func (file *lFile) Name() string {
-	switch file.Type() {
-	case lFileFile:
-		return fmt.Sprintf("file %s", file.fp.Name())
-	case lFileProcess:
-		return fmt.Sprintf("process %s", file.pp.Path)
+	if file.name == "" {
+		switch file.kind {
+		case lFileFile:
+			file.name = fmt.Sprintf("file %s", file.rawName)
+		case lFileProcess:
+			file.name = fmt.Sprintf("process %s", file.rawName)
+		}
 	}
-	return ""
+	return file.name
 }
 
-func (file *lFile) AbandonReadBuffer() error {
-	if file.Type() == lFileFile && file.reader != nil {
-		_, err := file.fp.Seek(-int64(file.reader.Buffered()), 1)
-		if err != nil {
-			return err
-		}
-		file.reader = bufio.NewReaderSize(file.fp, fileDefaultReadBuffer)
+func (file *lFile) flushWriteBuffer() error {
+	if fw, ok := file.writer.(flushableWriter); ok {
+		return fw.Flush()
 	}
 	return nil
 }
 
-func fileDefOut(L *LState) *LUserData {
-	return L.Get(UpvalueIndex(1)).(*LTable).RawGetInt(fileDefOutIndex).(*LUserData)
+func (file *lFile) prepareWrite() error {
+	if file.reader != nil && file.fp != nil {
+		if n := file.reader.Buffered(); n > 0 {
+			if _, err := file.fp.Seek(-int64(n), io.SeekCurrent); err != nil {
+				return err
+			}
+		}
+		file.reader.Reset(file.fp)
+	}
+	return nil
 }
 
-func fileDefIn(L *LState) *LUserData {
-	return L.Get(UpvalueIndex(1)).(*LTable).RawGetInt(fileDefInIndex).(*LUserData)
+func getDefaultFileTable(L *LState) *LTable {
+	if L.currentFrame == nil || L.currentFrame.Fn == nil {
+		L.RaiseError("default file table is not available")
+		return nil
+	}
+	uvs := L.currentFrame.Fn.Upvalues
+	if len(uvs) == 0 || uvs[0] == nil {
+		L.RaiseError("default file table is missing")
+		return nil
+	}
+	uvVal := uvs[0].valueV()
+	if !uvVal.isTable() {
+		L.RaiseError("default file table is invalid")
+		return nil
+	}
+	return uvVal.table()
+}
+
+func getDefaultFileUD(L *LState, idx int) *LUserData {
+	tbl := getDefaultFileTable(L)
+	v := tbl.rawGetIntV(idx)
+	if !v.isUserData() {
+		L.RaiseError("default file is not a file")
+		return nil
+	}
+	ud := v.userData()
+	if file, ok := ud.Value.(*lFile); !ok || file == nil {
+		L.RaiseError("default file is not a file")
+		return nil
+	}
+	return ud
+}
+
+func getDefaultFile(L *LState, idx int) *lFile {
+	return getDefaultFileUD(L, idx).Value.(*lFile)
+}
+
+func setDefaultFile(L *LState, idx int, ud *LUserData) {
+	getDefaultFileTable(L).rawSetIntV(idx, valUserData(ud))
 }
 
 func fileIsWritable(L *LState, file *lFile) int {
@@ -166,27 +297,31 @@ func fileIsReadable(L *LState, file *lFile) int {
 	return 0
 }
 
-var stdFiles = []struct {
-	name     string
-	file     *os.File
-	writable bool
-	readable bool
-}{
-	{"stdout", os.Stdout, true, false},
-	{"stdin", os.Stdin, false, true},
-	{"stderr", os.Stderr, true, false},
-}
-
 func OpenIo(L *LState) int {
 	mod := L.RegisterModule(IoLibName, map[string]LGFunction{}).(*LTable)
 	mt := L.NewTypeMetatable(lFileClass)
 	mt.RawSetString("__index", mt)
 	L.SetFuncs(mt, fileMethods)
-	mt.RawSetString("lines", L.NewClosure(fileLines, L.NewFunction(fileLinesIter)))
+	mt.RawSetString("lines", L.NewFunction(fileLines))
 
-	for _, finfo := range stdFiles {
-		file, _ := newFile(L, finfo.file, "", 0, os.FileMode(0), finfo.writable, finfo.readable)
-		mod.RawSetString(finfo.name, file)
+	stdDefs := []struct {
+		name     string
+		file     *os.File
+		writable bool
+		readable bool
+	}{
+		{"stdout", os.Stdout, true, false},
+		{"stdin", os.Stdin, false, true},
+		{"stderr", os.Stderr, true, false},
+	}
+	for _, finfo := range stdDefs {
+		var ud *LUserData
+		if finfo.file == nil {
+			ud = newNilStdFile(L, finfo.name)
+		} else {
+			ud, _ = newFile(L, finfo.file, "", 0, os.FileMode(0), finfo.writable, finfo.readable)
+		}
+		mod.RawSetString(finfo.name, ud)
 	}
 	uv := L.CreateTable(2, 0)
 	uv.RawSetInt(fileDefOutIndex, mod.RawGetString("stdout"))
@@ -194,7 +329,7 @@ func OpenIo(L *LState) int {
 	for name, fn := range ioFuncs {
 		mod.RawSetString(name, L.NewClosure(fn, uv))
 	}
-	mod.RawSetString("lines", L.NewClosure(ioLines, uv, L.NewClosure(ioLinesIter, uv)))
+	mod.RawSetString("lines", L.NewClosure(ioLines, uv))
 	// Modifications are being made in-place rather than returned?
 	L.Push(mod)
 	return 1
@@ -229,101 +364,212 @@ func fileToString(L *LState) int {
 	return 1
 }
 
+func appendLNumber(dst []byte, nm LNumber) []byte {
+	if isInteger(nm) {
+		return strconv.AppendInt(dst, int64(nm), 10)
+	}
+	return strconv.AppendFloat(dst, float64(nm), 'g', -1, 64)
+}
+
+func writeStringChecked(out io.Writer, s string) error {
+	if sw, ok := out.(io.StringWriter); ok {
+		n, err := sw.WriteString(s)
+		if err != nil {
+			return err
+		}
+		if n != len(s) {
+			return io.ErrShortWrite
+		}
+		return nil
+	}
+	b := unsafeFastStringToReadOnlyBytes(s)
+	n, err := out.Write(b)
+	if err != nil {
+		return err
+	}
+	if n != len(b) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
+func (file *lFile) writeNumberChecked(out io.Writer, nm LNumber) error {
+	buf := appendLNumber(file.numBuf[:0], nm)
+	n, err := out.Write(buf)
+	if err != nil {
+		return err
+	}
+	if n != len(buf) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
 func fileWriteAux(L *LState, file *lFile, idx int) int {
+	errorIfFileIsClosed(L, file)
 	if n := fileIsWritable(L, file); n != 0 {
 		return n
 	}
-	errorIfFileIsClosed(L, file)
-	top := L.GetTop()
-	out := file.writer
 	var err error
-	for i := idx; i <= top; i++ {
-		L.CheckTypes(i, LTNumber, LTString)
-		s := LVAsString(L.Get(i))
-		if _, err = out.Write(unsafeFastStringToReadOnlyBytes(s)); err != nil {
-			goto errreturn
+	if err = file.prepareWrite(); err != nil {
+		goto errreturn
+	}
+	{
+		top := L.GetTop()
+		base := L.currentLocalBase()
+		arr := L.reg.array
+		out := file.writer
+		for i := idx; i <= top; i++ {
+			v := arr[base+i-1]
+			if v.isString() {
+				if err = writeStringChecked(out, v.str()); err != nil {
+					goto errreturn
+				}
+			} else if v.isNumber() {
+				if err = file.writeNumberChecked(out, v.number()); err != nil {
+					goto errreturn
+				}
+			} else {
+				L.CheckTypes(i, LTNumber, LTString)
+				s := LVAsString(L.Get(i))
+				// Re-validate state after potentially reentrant external LValue.Type() calls.
+				base = L.currentLocalBase()
+				arr = L.reg.array
+				errorIfFileIsClosed(L, file)
+				if n := fileIsWritable(L, file); n != 0 {
+					return n
+				}
+				if err = file.prepareWrite(); err != nil {
+					goto errreturn
+				}
+				out = file.writer
+				if err = writeStringChecked(out, s); err != nil {
+					goto errreturn
+				}
+			}
 		}
 	}
-
-	file.AbandonReadBuffer()
-	L.Push(LTrue)
+	L.reg.PushV(valTrue)
 	return 1
 errreturn:
-
-	file.AbandonReadBuffer()
 	L.Push(LNil)
 	L.Push(LString(err.Error()))
 	L.Push(LNumber(1)) // C-Lua compatibility: Original Lua pushes errno to the stack
 	return 3
 }
 
-func fileCloseAux(L *LState, file *lFile) int {
-	file.closed = true
-	var err error
-	if file.writer != nil {
-		if bwriter, ok := file.writer.(*bufio.Writer); ok {
-			if err = bwriter.Flush(); err != nil {
-				goto errreturn
+func closeFileResources(file *lFile) (int, error) {
+	var firstErr error
+	if err := file.flushWriteBuffer(); err != nil {
+		firstErr = err
+	}
+	var exitStatus int
+	switch file.Type() {
+	case lFileFile:
+		if file.fp != nil {
+			if err := file.fp.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	case lFileProcess:
+		if file.pipeStdin != nil {
+			if err := file.pipeStdin.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if file.stdout != nil {
+			if err := file.stdout.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if file.pp != nil {
+			if err := file.pp.Wait(); err != nil {
+				if e2, ok := err.(*exec.ExitError); ok {
+					if s, ok := e2.Sys().(syscall.WaitStatus); ok {
+						exitStatus = s.ExitStatus()
+					} else if firstErr == nil {
+						firstErr = errors.New("Unimplemented for system where exec.ExitError.Sys() is not syscall.WaitStatus.")
+					}
+				} else if firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
 	}
-	file.AbandonReadBuffer()
+	file.closed = true
+	file.writer = nil
+	file.rawWriter = nil
+	file.pipeStdin = nil
+	file.reader = nil
+	file.stdout = nil
+	return exitStatus, firstErr
+}
 
-	switch file.Type() {
-	case lFileFile:
-		if err = file.fp.Close(); err != nil {
-			goto errreturn
+func unregisterTempFile(G *Global, target *lFile) {
+	if G == nil || target == nil {
+		return
+	}
+	for i, lf := range G.tempFiles {
+		if lf == target {
+			last := len(G.tempFiles) - 1
+			G.tempFiles[i] = G.tempFiles[last]
+			G.tempFiles[last] = nil
+			G.tempFiles = G.tempFiles[:last]
+			return
 		}
-		L.Push(LTrue)
-		return 1
-	case lFileProcess:
-		if file.stdout != nil {
-			file.stdout.Close() // ignore errors
-		}
-		err = file.pp.Wait()
-		var exitStatus int // Initialised to zero value = 0
-		if err != nil {
-			if e2, ok := err.(*exec.ExitError); ok {
-				if s, ok := e2.Sys().(syscall.WaitStatus); ok {
-					exitStatus = s.ExitStatus()
-				} else {
-					err = errors.New("Unimplemented for system where exec.ExitError.Sys() is not syscall.WaitStatus.")
-				}
-			}
-		} else {
-			exitStatus = 0
-		}
+	}
+}
+
+func fileCloseAux(L *LState, file *lFile) int {
+	if file.closed {
+		L.RaiseError("attempt to use a closed file")
+		return 0
+	}
+	tempPath := file.tempPath
+	exitStatus, firstErr := closeFileResources(file)
+	if tempPath != "" {
+		unregisterTempFile(L.G, file)
+		_ = os.Remove(tempPath)
+		file.tempPath = ""
+	}
+	if firstErr != nil {
+		L.RaiseError("%s", firstErr.Error())
+		return 0
+	}
+	if file.Type() == lFileProcess {
 		L.Push(LNumber(exitStatus))
 		return 1
 	}
-
-errreturn:
-	L.RaiseError(err.Error())
-	return 0
+	L.Push(LTrue)
+	return 1
 }
 
 func fileFlushAux(L *LState, file *lFile) int {
+	errorIfFileIsClosed(L, file)
 	if n := fileIsWritable(L, file); n != 0 {
 		return n
 	}
-	errorIfFileIsClosed(L, file)
 
-	if bwriter, ok := file.writer.(*bufio.Writer); ok {
-		if err := bwriter.Flush(); err != nil {
-			L.Push(LNil)
-			L.Push(LString(err.Error()))
-			return 2
-		}
+	if err := file.flushWriteBuffer(); err != nil {
+		L.Push(LNil)
+		L.Push(LString(err.Error()))
+		return 2
 	}
 	L.Push(LTrue)
 	return 1
 }
 
 func fileReadAux(L *LState, file *lFile, idx int) int {
+	errorIfFileIsClosed(L, file)
 	if n := fileIsReadable(L, file); n != 0 {
 		return n
 	}
-	errorIfFileIsClosed(L, file)
+	if err := file.flushWriteBuffer(); err != nil {
+		L.Push(LNil)
+		L.Push(LString(err.Error()))
+		L.Push(LNumber(1))
+		return 3
+	}
 	if L.GetTop() == idx-1 {
 		L.Push(LString("*l"))
 	}
@@ -339,7 +585,10 @@ func fileReadAux(L *LState, file *lFile, idx int) int {
 					L.Push(LNil)
 					goto normalreturn
 				}
-				file.reader.UnreadByte()
+				if err != nil {
+					goto errreturn
+				}
+				_ = file.reader.UnreadByte()
 			}
 			var buf []byte
 			var iseof bool
@@ -354,8 +603,8 @@ func fileReadAux(L *LState, file *lFile, idx int) int {
 			L.Push(LString(string(buf)))
 		case LString:
 			options := L.CheckString(i)
-			if len(options) > 0 && options[0] != '*' {
-				L.ArgError(2, "invalid options:"+options)
+			if len(options) < 2 || options[0] != '*' {
+				L.ArgError(i, "invalid options:"+options)
 			}
 			for _, opt := range options[1:] {
 				switch opt {
@@ -382,9 +631,9 @@ func fileReadAux(L *LState, file *lFile, idx int) int {
 					}
 					L.Push(LString(string(buf)))
 				case 'l':
-					var buf []byte
+					var line string
 					var iseof bool
-					buf, err, iseof = readBufioLine(file.reader)
+					line, err, iseof = readLineString(file.reader)
 					if iseof {
 						L.Push(LNil)
 						goto normalreturn
@@ -392,7 +641,7 @@ func fileReadAux(L *LState, file *lFile, idx int) int {
 					if err != nil {
 						goto errreturn
 					}
-					L.Push(LString(string(buf)))
+					L.reg.PushV(valString(line))
 				default:
 					L.ArgError(2, "invalid options:"+string(opt))
 				}
@@ -418,35 +667,54 @@ func fileSeek(L *LState) int {
 		L.Push(LString("can not seek a process."))
 		return 2
 	}
+	errorIfFileIsClosed(L, file)
+	if file.fp == nil {
+		L.Push(LNil)
+		L.Push(LString("file is not seekable"))
+		return 2
+	}
 
 	top := L.GetTop()
-	if top == 1 {
-		L.Push(LString("cur"))
-		L.Push(LNumber(0))
-	} else if top == 2 {
-		L.Push(LNumber(0))
+	whence := io.SeekCurrent
+	var offset int64
+	if top >= 2 && !L.getV(2).isNil() {
+		whence = L.CheckOption(2, fileSeekOptions)
+	}
+	if top >= 3 && !L.getV(3).isNil() {
+		offset = L.CheckInt64(3)
 	}
 
-	var pos int64
-	var err error
-
-	err = file.AbandonReadBuffer()
-	if err != nil {
-		goto errreturn
+	if err := file.flushWriteBuffer(); err != nil {
+		L.Push(LNil)
+		L.Push(LString(err.Error()))
+		return 2
 	}
 
-	pos, err = file.fp.Seek(L.CheckInt64(3), L.CheckOption(2, fileSeekOptions))
+	seekOffset := offset
+	if whence == io.SeekCurrent && file.reader != nil {
+		buffered := int64(file.reader.Buffered())
+		if buffered > 0 {
+			if offset < math.MinInt64+buffered {
+				L.Push(LNil)
+				L.Push(LString("seek offset underflow"))
+				return 2
+			}
+			seekOffset = offset - buffered
+		}
+	}
+
+	pos, err := file.fp.Seek(seekOffset, whence)
 	if err != nil {
-		goto errreturn
+		L.Push(LNil)
+		L.Push(LString(err.Error()))
+		return 2
+	}
+	if file.reader != nil {
+		file.reader.Reset(file.fp)
 	}
 
 	L.Push(LNumber(pos))
 	return 1
-
-errreturn:
-	L.Push(LNil)
-	L.Push(LString(err.Error()))
-	return 2
 }
 
 func fileWrite(L *LState) int {
@@ -461,32 +729,137 @@ func fileFlush(L *LState) int {
 	return fileFlushAux(L, checkFile(L))
 }
 
-func fileLinesIter(L *LState) int {
-	var file *lFile
-	if ud, ok := L.Get(1).(*LUserData); ok {
-		file = ud.Value.(*lFile)
-	} else {
-		file = L.Get(UpvalueIndex(2)).(*LUserData).Value.(*lFile)
-	}
-	buf, _, err := file.reader.ReadLine()
-	if err != nil {
-		if err == io.EOF {
-			L.Push(LNil)
-			return 1
+func readLineString(reader *bufio.Reader) (string, error, bool) {
+	line, err := reader.ReadSlice('\n')
+	if err == nil {
+		n := len(line)
+		if n > 0 && line[n-1] == '\n' {
+			n--
+			if n > 0 && line[n-1] == '\r' {
+				n--
+			}
 		}
-		L.RaiseError(err.Error())
+		return string(line[:n]), nil, false
 	}
-	L.Push(LString(string(buf)))
+	if err == io.EOF {
+		if len(line) == 0 {
+			return "", nil, true
+		}
+		return string(line), nil, false
+	}
+	if err != bufio.ErrBufferFull {
+		return "", err, false
+	}
+	var sb strings.Builder
+	sb.Grow(len(line) * 2)
+	sb.Write(line)
+	for {
+		frag, err := reader.ReadSlice('\n')
+		if err == nil {
+			n := len(frag)
+			if n > 0 && frag[n-1] == '\n' {
+				n--
+				if n > 0 && frag[n-1] == '\r' {
+					n--
+					sb.Write(frag[:n])
+					return sb.String(), nil, false
+				}
+				if n == 0 {
+					s := sb.String()
+					if len(s) > 0 && s[len(s)-1] == '\r' {
+						s = s[:len(s)-1]
+					}
+					return s, nil, false
+				}
+			}
+			sb.Write(frag[:n])
+			return sb.String(), nil, false
+		}
+		if err == io.EOF {
+			sb.Write(frag)
+			return sb.String(), nil, false
+		}
+		if err != bufio.ErrBufferFull {
+			return "", err, false
+		}
+		sb.Write(frag)
+	}
+}
+
+type lineIterState struct {
+	file    *lFile
+	toclose bool
+}
+
+func newLineIterClosure(L *LState, file *lFile, toclose bool) *LFunction {
+	ud := L.NewUserData()
+	ud.Value = &lineIterState{file: file, toclose: toclose}
+	return L.NewClosure(linesIter, ud)
+}
+
+func readLinesIterAux(L *LState, file *lFile, toclose bool) int {
+	if file == nil || file.closed {
+		L.RaiseError("file is already closed")
+		return 0
+	}
+	if file.reader == nil {
+		L.RaiseError("%s is opened for only writing.", file.Name())
+		return 0
+	}
+	if err := file.flushWriteBuffer(); err != nil {
+		if toclose {
+			_, _ = closeFileResources(file)
+		}
+		L.RaiseError("%s", err.Error())
+		return 0
+	}
+	line, err, iseof := readLineString(file.reader)
+	if iseof {
+		if toclose {
+			if _, cerr := closeFileResources(file); cerr != nil {
+				L.RaiseError("%s", cerr.Error())
+				return 0
+			}
+		}
+		L.Push(LNil)
+		return 1
+	}
+	if err != nil {
+		if toclose {
+			_, _ = closeFileResources(file)
+		}
+		L.RaiseError("%s", err.Error())
+		return 0
+	}
+	L.reg.PushV(valString(line))
 	return 1
+}
+
+func linesIter(L *LState) int {
+	var st *lineIterState
+	if L.currentFrame != nil && L.currentFrame.Fn != nil {
+		if uvs := L.currentFrame.Fn.Upvalues; len(uvs) > 0 && uvs[0] != nil {
+			v := uvs[0].valueV()
+			if v.isUserData() {
+				st, _ = v.userData().Value.(*lineIterState)
+			}
+		}
+	}
+	if st == nil || st.file == nil {
+		L.RaiseError("invalid line iterator state")
+		return 0
+	}
+	return readLinesIterAux(L, st.file, st.toclose)
 }
 
 func fileLines(L *LState) int {
 	file := checkFile(L)
-	ud := L.CheckUserData(1)
-	if n := fileIsReadable(L, file); n != 0 {
+	errorIfFileIsClosed(L, file)
+	if file.reader == nil {
+		L.RaiseError("%s is opened for only writing.", file.Name())
 		return 0
 	}
-	L.Push(L.NewClosure(fileLinesIter, L.Get(UpvalueIndex(1)), ud))
+	L.Push(newLineIterClosure(L, file, false))
 	return 1
 }
 
@@ -494,64 +867,74 @@ func fileRead(L *LState) int {
 	return fileReadAux(L, checkFile(L), 2)
 }
 
-var filebufOptions = []string{"no", "full"}
+var filebufOptions = []string{"no", "full", "line"}
 
 func fileSetVBuf(L *LState) int {
-	var err error
-	var writer io.Writer
 	file := checkFile(L)
+	errorIfFileIsClosed(L, file)
 	if n := fileIsWritable(L, file); n != 0 {
 		return n
 	}
-	switch filebufOptions[L.CheckOption(2, filebufOptions)] {
+	mode := filebufOptions[L.CheckOption(2, filebufOptions)]
+
+	bufsize := fileDefaultWriteBuffer
+	if mode != "no" && L.GetTop() >= 3 && !L.getV(3).isNil() {
+		v := L.getV(3)
+		if !v.isNumber() {
+			L.TypeError(3, LTNumber)
+		}
+		fv := float64(v.number())
+		if math.IsNaN(fv) || math.IsInf(fv, 0) || fv < 0 || fv > float64(fileMaxWriteBuffer) || math.Trunc(fv) != fv {
+			L.ArgError(3, fmt.Sprintf("invalid buffer size (must be an integer between 0 and %d)", fileMaxWriteBuffer))
+		}
+		n := int(fv)
+		if n > 0 {
+			bufsize = n
+		}
+	}
+
+	if err := file.flushWriteBuffer(); err != nil {
+		L.Push(LNil)
+		L.Push(LString(err.Error()))
+		return 2
+	}
+
+	sink := file.rawWriter
+	if sink == nil {
+		L.Push(LNil)
+		L.Push(LString("file is not writable"))
+		return 2
+	}
+	switch mode {
 	case "no":
-		switch file.Type() {
-		case lFileFile:
-			file.writer = file.fp
-		case lFileProcess:
-			file.writer, err = file.pp.StdinPipe()
-			if err != nil {
-				goto errreturn
-			}
-		}
-	case "full", "line": // TODO line buffer not supported
-		bufsize := L.OptInt(3, fileDefaultWriteBuffer)
-		switch file.Type() {
-		case lFileFile:
-			file.writer = bufio.NewWriterSize(file.fp, bufsize)
-		case lFileProcess:
-			writer, err = file.pp.StdinPipe()
-			if err != nil {
-				goto errreturn
-			}
-			file.writer = bufio.NewWriterSize(writer, bufsize)
-		}
+		file.writer = sink
+	case "full":
+		file.writer = bufio.NewWriterSize(sink, bufsize)
+	case "line":
+		file.writer = newLineBufferedWriter(sink, bufsize)
 	}
 	L.Push(LTrue)
 	return 1
-errreturn:
-	L.Push(LNil)
-	L.Push(LString(err.Error()))
-	return 2
 }
 
 func ioInput(L *LState) int {
 	if L.GetTop() == 0 {
-		L.Push(fileDefIn(L))
+		L.Push(getDefaultFileUD(L, fileDefInIndex))
 		return 1
 	}
 	switch lv := L.Get(1).(type) {
 	case LString:
+		tbl := getDefaultFileTable(L)
 		file, err := newFile(L, nil, string(lv), os.O_RDONLY, 0600, false, true)
 		if err != nil {
-			L.RaiseError(err.Error())
+			L.RaiseError("%s", err.Error())
 		}
-		L.Get(UpvalueIndex(1)).(*LTable).RawSetInt(fileDefInIndex, file)
+		tbl.rawSetIntV(fileDefInIndex, valUserData(file))
 		L.Push(file)
 		return 1
 	case *LUserData:
-		if _, ok := lv.Value.(*lFile); ok {
-			L.Get(UpvalueIndex(1)).(*LTable).RawSetInt(fileDefInIndex, lv)
+		if f, ok := lv.Value.(*lFile); ok && f != nil {
+			setDefaultFile(L, fileDefInIndex, lv)
 			L.Push(lv)
 			return 1
 		}
@@ -563,52 +946,39 @@ func ioInput(L *LState) int {
 
 func ioClose(L *LState) int {
 	if L.GetTop() == 0 {
-		return fileCloseAux(L, fileDefOut(L).Value.(*lFile))
+		return fileCloseAux(L, getDefaultFile(L, fileDefOutIndex))
 	}
 	return fileClose(L)
 }
 
 func ioFlush(L *LState) int {
-	return fileFlushAux(L, fileDefOut(L).Value.(*lFile))
-}
-
-func ioLinesIter(L *LState) int {
-	var file *lFile
-	toclose := false
-	if ud, ok := L.Get(1).(*LUserData); ok {
-		file = ud.Value.(*lFile)
-	} else {
-		file = L.Get(UpvalueIndex(2)).(*LUserData).Value.(*lFile)
-		toclose = true
-	}
-	buf, _, err := file.reader.ReadLine()
-	if err != nil {
-		if err == io.EOF {
-			if toclose {
-				fileCloseAux(L, file)
-			}
-			L.Push(LNil)
-			return 1
-		}
-		L.RaiseError(err.Error())
-	}
-	L.Push(LString(string(buf)))
-	return 1
+	return fileFlushAux(L, getDefaultFile(L, fileDefOutIndex))
 }
 
 func ioLines(L *LState) int {
 	if L.GetTop() == 0 {
-		L.Push(L.Get(UpvalueIndex(2)))
-		L.Push(fileDefIn(L))
+		ud := getDefaultFileUD(L, fileDefInIndex)
+		file := ud.Value.(*lFile)
+		if file.closed {
+			L.RaiseError("default input file is closed")
+			return 0
+		}
+		if file.reader == nil {
+			L.RaiseError("%s is opened for only writing.", file.Name())
+			return 0
+		}
+		L.Push(newLineIterClosure(L, file, false))
+		L.Push(ud)
 		return 2
 	}
 
 	path := L.CheckString(1)
 	ud, err := newFile(L, nil, path, os.O_RDONLY, os.FileMode(0600), false, true)
 	if err != nil {
+		L.RaiseError("%s", err.Error())
 		return 0
 	}
-	L.Push(L.NewClosure(ioLinesIter, L.Get(UpvalueIndex(1)), ud))
+	L.Push(newLineIterClosure(L, ud.Value.(*lFile), true))
 	return 1
 }
 
@@ -680,7 +1050,7 @@ func ioPopen(L *LState) int {
 }
 
 func ioRead(L *LState) int {
-	return fileReadAux(L, fileDefIn(L).Value.(*lFile), 1)
+	return fileReadAux(L, getDefaultFile(L, fileDefInIndex), 1)
 }
 
 func ioType(L *LState) int {
@@ -690,7 +1060,7 @@ func ioType(L *LState) int {
 		return 1
 	}
 	file, ok := ud.Value.(*lFile)
-	if !ok {
+	if !ok || file == nil {
 		L.Push(LNil)
 		return 1
 	}
@@ -703,35 +1073,43 @@ func ioType(L *LState) int {
 }
 
 func ioTmpFile(L *LState) int {
+	if L.G == nil || L.G.MainThread == nil || L.G.MainThread.IsClosed() {
+		L.Push(LNil)
+		L.Push(LString("cannot create temporary file on closed state"))
+		return 2
+	}
 	file, err := os.CreateTemp("", "")
 	if err != nil {
 		L.Push(LNil)
 		L.Push(LString(err.Error()))
 		return 2
 	}
-	L.G.tempFiles = append(L.G.tempFiles, file)
 	ud, _ := newFile(L, file, "", 0, os.FileMode(0), true, true)
+	lf := ud.Value.(*lFile)
+	lf.tempPath = file.Name()
+	L.G.tempFiles = append(L.G.tempFiles, lf)
 	L.Push(ud)
 	return 1
 }
 
 func ioOutput(L *LState) int {
 	if L.GetTop() == 0 {
-		L.Push(fileDefOut(L))
+		L.Push(getDefaultFileUD(L, fileDefOutIndex))
 		return 1
 	}
 	switch lv := L.Get(1).(type) {
 	case LString:
+		tbl := getDefaultFileTable(L)
 		file, err := newFile(L, nil, string(lv), os.O_WRONLY|os.O_CREATE, 0600, true, false)
 		if err != nil {
-			L.RaiseError(err.Error())
+			L.RaiseError("%s", err.Error())
 		}
-		L.Get(UpvalueIndex(1)).(*LTable).RawSetInt(fileDefOutIndex, file)
+		tbl.rawSetIntV(fileDefOutIndex, valUserData(file))
 		L.Push(file)
 		return 1
 	case *LUserData:
-		if _, ok := lv.Value.(*lFile); ok {
-			L.Get(UpvalueIndex(1)).(*LTable).RawSetInt(fileDefOutIndex, lv)
+		if f, ok := lv.Value.(*lFile); ok && f != nil {
+			setDefaultFile(L, fileDefOutIndex, lv)
 			L.Push(lv)
 			return 1
 		}
@@ -742,7 +1120,7 @@ func ioOutput(L *LState) int {
 }
 
 func ioWrite(L *LState) int {
-	return fileWriteAux(L, fileDefOut(L).Value.(*lFile), 1)
+	return fileWriteAux(L, getDefaultFile(L, fileDefOutIndex), 1)
 }
 
 //

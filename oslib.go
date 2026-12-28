@@ -98,8 +98,13 @@ func osExecute(L *LState) int {
 }
 
 func osExit(L *LState) int {
-	L.Close()
-	os.Exit(L.OptInt(1, 0))
+	code := L.OptInt(1, 0)
+	if L.G != nil && L.G.MainThread != nil {
+		L.G.MainThread.Close()
+	} else {
+		L.Close()
+	}
+	os.Exit(code)
 	return 1
 }
 

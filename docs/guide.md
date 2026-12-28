@@ -437,7 +437,7 @@ L := lua.NewState(lua.Options{
 defer L.Close()
 ```
 
-Package-level defaults (`lua.RegistrySize`, `lua.RegistryGrowStep`, `lua.CallStackSize`) apply when fields are omitted. Child coroutines created via `L.NewThread()` inherit their parent's sizing options.
+Package-level defaults (`lua.RegistrySize`, `lua.RegistryGrowStep`, `lua.CallStackSize`) apply when fields are omitted. Child coroutines created via `L.NewThread()` start with compact auto-growing register and call-frame stacks (64 slots and 8 frames initially) capped at the parent's configured limits (`max(RegistrySize, RegistryMaxSize)` and `CallStackSize`), avoiding upfront allocation for lightweight coroutines. If the parent has a `context.Context`, child contexts are canceled when the thread terminates or is closed, or when the caller invokes the returned `CancelFunc`.
 
 ---
 

@@ -1176,7 +1176,7 @@ func TestShapeTempSlotGCAcrossYield(t *testing.T) {
 	runtime.KeepAlive(co)
 }
 
-func TestShapePhase2MustBeNilAndOwnNilIC(t *testing.T) {
+func TestShapeMustBeNilAndOwnNilIC(t *testing.T) {
 	L := NewState()
 	defer L.Close()
 
@@ -1391,7 +1391,7 @@ func TestShapePhase2MustBeNilAndOwnNilIC(t *testing.T) {
 	}
 }
 
-func TestShapePhase2PartialConstAndInitRecord(t *testing.T) {
+func TestShapePartialConstAndInitRecord(t *testing.T) {
 	L := NewState()
 	defer L.Close()
 
@@ -1514,7 +1514,7 @@ func TestShapePhase2PartialConstAndInitRecord(t *testing.T) {
 	}
 
 	// 4. High constant pool (>256) fallback preserves prefilled constants AND exact
-	// HEAD constant-pool ordering at the 249..256 RK boundary (P1-1 Counterexamples A & B).
+	// HEAD constant-pool ordering at the 249..256 RK boundary (cases A & B).
 	{
 		var sb strings.Builder
 		sb.WriteString("local acc = 0\n")
@@ -1559,7 +1559,7 @@ func TestShapePhase2PartialConstAndInitRecord(t *testing.T) {
 			assert(q.tag == 42 and q.a == 1 and q.key == nil and q.alt == 7)
 		`)
 		if err := L.DoString(sbA.String()); err != nil {
-			t.Fatalf("P1-1 Counterexample A failed: %v", err)
+			t.Fatalf("RK boundary case A failed: %v", err)
 		}
 
 		// Counterexample B: 1 live local v + 247 distinct number constants (0 and 20001..20246)
@@ -1579,7 +1579,7 @@ func TestShapePhase2PartialConstAndInitRecord(t *testing.T) {
 		sbB.WriteString("{ z = not v, a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8 }\nend\n")
 		sbB.WriteString("local res = { build() }\nlocal t = res[253]\nassert(t.z == false and t.a == 1 and t.h == 8)\n")
 		if err := L.DoString(sbB.String()); err != nil {
-			t.Fatalf("P1-1 Counterexample B failed: %v", err)
+			t.Fatalf("RK boundary case B failed: %v", err)
 		}
 	}
 
@@ -1796,7 +1796,7 @@ func TestShapePhase2PartialConstAndInitRecord(t *testing.T) {
 	}
 }
 
-func TestShapePhase2DynamicTransitions(t *testing.T) {
+func TestShapeDynamicTransitions(t *testing.T) {
 	L := NewState()
 	defer L.Close()
 
@@ -2115,7 +2115,7 @@ func TestShapePhase2DynamicTransitions(t *testing.T) {
 			t.Fatalf("existing non-root edge broke after overflow: ok=%v got=%d want=%d", ok, got, firstChildIdx)
 		}
 
-		// 10d. Transition IC takes over after one-time historical overwrite (P2-3).
+		// 10d. Transition IC takes over after one-time historical overwrite.
 		Ltr := NewState()
 		defer Ltr.Close()
 		fnTr, err := Ltr.LoadString(`
@@ -2151,7 +2151,7 @@ func TestShapePhase2DynamicTransitions(t *testing.T) {
 		}
 
 		// 10e. seedProtoShapes uses a replaceable cache (still caches hot proto after 300+ loads)
-		// and skips pure leaf protos without touching the cache (P2-3).
+		// and skips pure leaf protos without touching the cache.
 		var sbSeed strings.Builder
 		sbSeed.WriteString("return {\n")
 		for i := 1; i <= 2048; i++ {
@@ -2297,7 +2297,7 @@ func TestShapePhase2DynamicTransitions(t *testing.T) {
 	}
 }
 
-func TestShapePhase2Differential(t *testing.T) {
+func TestShapeDifferential(t *testing.T) {
 	// Randomized differential test: execute identical generated Lua programs
 	// against Shape-backed tables vs forced Dictionary tables (seeded with [false]=true)
 	// across recModePartialConst, OP_INITRECORD, dynamic {} chains, static->dynamic
@@ -2434,7 +2434,7 @@ func TestShapePhase2Differential(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 3: 2-way Proto Method IC, _G Fast Path, and MaxTableGetLoop Guards
+// 2-way Proto Method IC, _G Fast Path, and MaxTableGetLoop Guards
 // ---------------------------------------------------------------------------
 
 func TestProtoICMonoPolyAndGetKS(t *testing.T) {
@@ -4223,7 +4223,7 @@ func TestProtoICRandomizedDifferential(t *testing.T) {
 	// insertion order, same-layout different-__index instances, mixed access ratios
 	// (1:1, 1:4, 4:1, phase shift), Dict/Proto mixes, hot replacement, deletion,
 	// restoration, own override, own-nil, inheritance, and gob roundtrips.
-	var seed uint64 = 0x504841534533 // "PHASE3"
+	var seed uint64 = 0x504841534533 // deterministic seed
 	nextRand := func() uint64 {
 		seed ^= seed << 13
 		seed ^= seed >> 7

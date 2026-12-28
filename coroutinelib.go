@@ -45,6 +45,26 @@ func coResume(L *LState) int {
 
 func coResumeAux(L *LState, wrapped bool) int {
 	th := L.CheckThread(1)
+	if L.IsClosed() || (L.G != nil && L.G.MainThread != nil && L.G.MainThread.IsClosed()) {
+		msg := "can not resume from a closed state"
+		if wrapped {
+			L.RaiseError(msg)
+			return 0
+		}
+		L.Push(LFalse)
+		L.Push(LString(msg))
+		return 2
+	}
+	if L.G == nil || th.G == nil || th.G != L.G {
+		msg := "can not resume a thread from a different state"
+		if wrapped {
+			L.RaiseError(msg)
+			return 0
+		}
+		L.Push(LFalse)
+		L.Push(LString(msg))
+		return 2
+	}
 	if L.G.CurrentThread == th || L == th {
 		msg := "can not resume a running thread"
 		if wrapped {
@@ -65,7 +85,7 @@ func coResumeAux(L *LState, wrapped bool) int {
 		L.Push(LString(msg))
 		return 2
 	}
-	if th.Dead || (!th.isStarted() && th.stack.IsEmpty()) {
+	if th.Dead || th.IsClosed() || (!th.isStarted() && th.stack.IsEmpty()) {
 		msg := "can not resume a dead thread"
 		if wrapped {
 			L.RaiseError(msg)
@@ -118,7 +138,14 @@ func coStatus(L *LState) int {
 }
 
 func wrapaux(L *LState) int {
-	L.Insert(L.ToThread(UpvalueIndex(1)), 1)
+	thVal := valNil
+	if uvs := L.currentFrame.Fn.Upvalues; len(uvs) > 0 && uvs[0] != nil {
+		v := uvs[0].valueV()
+		if v.isThread() {
+			thVal = v
+		}
+	}
+	L.reg.InsertV(thVal, L.currentLocalBase())
 	return coResumeAux(L, true)
 }
 

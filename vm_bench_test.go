@@ -2,6 +2,8 @@ package lua
 
 import (
 	"context"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -771,7 +773,7 @@ func BenchmarkVM_TransitionAfterOverwrite(b *testing.B) {
 	`, nil)
 }
 
-// 11. Phase 3: 2-way Proto IC, global fast path, mixed & non-self metatable benchmarks
+// 11. 2-way Proto IC, global fast path, mixed & non-self metatable benchmarks
 
 func BenchmarkVM_OOPPoly2(b *testing.B) {
 	runBenchLua(b, `
@@ -1067,4 +1069,109 @@ func BenchmarkVM_CallMultiRet3(b *testing.B) {
 		end
 		assert(math.abs(run() - 6600) < 1e-6)
 	`, nil)
+}
+
+func BenchmarkVM_NewThread(b *testing.B) {
+	L := NewState()
+	defer L.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = L.NewThread()
+	}
+}
+
+func BenchmarkVM_CoroResumeYield(b *testing.B) {
+	runBenchLua(b, `
+		local resume, yield = coroutine.resume, coroutine.yield
+		local co = coroutine.create(function(v)
+			while true do
+				v = yield(v + 1)
+			end
+		end)
+		function run()
+			local v = 0
+			local ok
+			for i = 1, 1000 do
+				ok, v = resume(co, v)
+			end
+			return v
+		end
+		assert(run() == 1000)
+	`, nil)
+}
+
+func BenchmarkVM_UnpackStrChar2074(b *testing.B) {
+	runBenchLua(b, `
+		local unpack, char = unpack, string.char
+		local buf = {}
+		for i = 1, 2074 do buf[i] = 65 + (i % 26) end
+		function run()
+			local s = char(unpack(buf, 1, 2074))
+			return #s
+		end
+		assert(run() == 2074)
+	`, nil)
+}
+
+func BenchmarkVM_ModuloInt(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local last = 42
+			for i = 1, 5000 do
+				last = (last * 3877 + 29573) % 139968
+			end
+			return last
+		end
+	`, nil)
+}
+
+func BenchmarkVM_ModuloFloatFallback(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local last = 42.5
+			for i = 1, 2000 do
+				last = (last * 3877 + 29573) % 139968.125
+			end
+			return last
+		end
+	`, nil)
+}
+
+func BenchmarkVM_FileLinesShort(b *testing.B) {
+	L := NewState()
+	defer L.Close()
+	tmp := b.TempDir() + "/lines.txt"
+	var sb strings.Builder
+	line := strings.Repeat("a", 80) + "\n"
+	for i := 0; i < 200; i++ {
+		sb.WriteString(line)
+	}
+	if err := os.WriteFile(tmp, []byte(sb.String()), 0600); err != nil {
+		b.Fatal(err)
+	}
+	L.SetGlobal("bench_lines_path", LString(tmp))
+	if err := L.DoString(`
+		bench_lines_f = assert(io.open(bench_lines_path, "r"))
+		function run()
+			assert(bench_lines_f:seek("set", 0))
+			local n = 0
+			for ln in bench_lines_f:lines() do n = n + #ln end
+			return n
+		end
+		assert(run() == 16000)
+	`); err != nil {
+		b.Fatal(err)
+	}
+	defer func() {
+		_ = L.DoString(`bench_lines_f:close()`)
+	}()
+	fn := L.GetGlobal("run")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := L.CallByParam(P{Fn: fn, NRet: 0, Protect: true}); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

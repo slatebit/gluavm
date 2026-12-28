@@ -88,20 +88,22 @@ type P struct {
 // Options is a configuration that is used to create a new LState.
 type Options struct {
 	// Call stack size. This defaults to `lua.CallStackSize`.
+	// Child threads created by NewThread start with a compact auto-growing call stack capped at this limit.
 	CallStackSize int
 	// Data stack size. This defaults to `lua.RegistrySize`.
+	// Child threads created by NewThread start with a compact auto-growing registry capped at max(RegistrySize, RegistryMaxSize).
 	RegistrySize int
 	// Allow the registry to grow from the registry size specified up to a value of RegistryMaxSize. A value of 0
-	// indicates no growth is permitted. The registry will not shrink again after any growth.
+	// indicates no growth is permitted beyond RegistrySize. The registry will not shrink again after any growth.
 	RegistryMaxSize int
 	// If growth is enabled, step up by an additional `RegistryGrowStep` each time to avoid having to resize too often.
-	// This defaults to `lua.RegistryGrowStep`
+	// This defaults to `lua.RegistryGrowStep`.
 	RegistryGrowStep int
 	// Controls whether or not libraries are opened by default
 	SkipOpenLibs bool
 	// Tells whether a Go stacktrace should be included in a Lua stacktrace when panics occur.
 	IncludeGoStackTrace bool
-	// If `MinimizeStackMemory` is set, the call stack will be automatically grown or shrank up to a limit of
+	// If `MinimizeStackMemory` is set, the main thread call stack will be automatically grown or shrank up to a limit of
 	// `CallStackSize` in order to minimize memory usage. This does incur a slight performance penalty.
 	MinimizeStackMemory bool
 }
@@ -194,7 +196,12 @@ func (cs *callFrameStack) grow() {
 		newLen = cs.maxSize
 	}
 	newArr := make([]callFrame, newLen)
-	copy(newArr, cs.array[:cs.sp])
+	oldArr := cs.array
+	copy(newArr, oldArr[:cs.sp])
+	for i := 0; i < cs.sp; i++ {
+		oldArr[i].Fn = nil
+		oldArr[i].Parent = nil
+	}
 	if cs.sp > 0 {
 		newArr[0].Parent = nil
 		for i := 1; i < cs.sp; i++ {
@@ -213,7 +220,12 @@ func (cs *callFrameStack) shrink() {
 		newLen = FramesPerSegment
 	}
 	newArr := make([]callFrame, newLen)
-	copy(newArr, cs.array[:cs.sp])
+	oldArr := cs.array
+	copy(newArr, oldArr[:cs.sp])
+	for i := 0; i < cs.sp; i++ {
+		oldArr[i].Fn = nil
+		oldArr[i].Parent = nil
+	}
 	if cs.sp > 0 {
 		newArr[0].Parent = nil
 		for i := 1; i < cs.sp; i++ {
@@ -284,15 +296,18 @@ func (cs *callFrameStack) FreeAll() {
 
 /* registry {{{ */
 
+const threadInitRegistrySize = 64
+
 type registryHandler interface {
 	registryOverflow()
 }
 type registry struct {
-	array   []tvalue
-	top     int
-	growBy  int
-	maxSize int
-	handler registryHandler
+	array    []tvalue
+	top      int
+	growBy   int
+	maxSize  int
+	handler  registryHandler
+	autoGrow bool
 }
 
 func newRegistry(handler registryHandler, initialSize int, growBy int, maxSize int) *registry {
@@ -300,7 +315,41 @@ func newRegistry(handler registryHandler, initialSize int, growBy int, maxSize i
 	for i := range arr {
 		arr[i] = valNil
 	}
-	return &registry{arr, 0, growBy, maxSize, handler}
+	return &registry{
+		array:    arr,
+		top:      0,
+		growBy:   growBy,
+		maxSize:  maxSize,
+		handler:  handler,
+		autoGrow: false,
+	}
+}
+
+func newThreadRegistry(handler registryHandler, options Options) *registry {
+	maxSize := options.RegistryMaxSize
+	if maxSize < options.RegistrySize {
+		maxSize = options.RegistrySize
+	}
+	initSize := threadInitRegistrySize
+	if initSize > maxSize {
+		initSize = maxSize
+	}
+	growBy := options.RegistryGrowStep
+	if growBy < 1 {
+		growBy = RegistryGrowStep
+	}
+	arr := make([]tvalue, initSize)
+	for i := range arr {
+		arr[i] = valNil
+	}
+	return &registry{
+		array:    arr,
+		top:      0,
+		growBy:   growBy,
+		maxSize:  maxSize,
+		handler:  handler,
+		autoGrow: true,
+	}
 }
 
 func (rg *registry) checkSize(requiredSize int) {
@@ -310,13 +359,28 @@ func (rg *registry) checkSize(requiredSize int) {
 }
 
 func (rg *registry) resize(requiredSize int) {
-	newSize := requiredSize + rg.growBy // give some padding
-	if newSize > rg.maxSize {
-		newSize = rg.maxSize
-	}
-	if newSize < requiredSize {
+	if requiredSize < 0 || requiredSize > rg.maxSize {
 		rg.handler.registryOverflow()
 		return
+	}
+	newSize := requiredSize
+	if rg.growBy > 0 {
+		if rg.growBy >= rg.maxSize-requiredSize {
+			newSize = rg.maxSize
+		} else {
+			newSize = requiredSize + rg.growBy
+		}
+	}
+	if rg.autoGrow {
+		var dbl int
+		if cap(rg.array) >= rg.maxSize/2 {
+			dbl = rg.maxSize
+		} else {
+			dbl = cap(rg.array) * 2
+		}
+		if dbl > newSize {
+			newSize = dbl
+		}
 	}
 	rg.forceResize(newSize)
 }
@@ -425,12 +489,16 @@ func (rg *registry) CopyRange(regv, start, limit, n int) {
 		limit = rg.top
 	}
 	arr := rg.array
-	for i := 0; i < n; i++ {
-		srcIdx := start + i
-		if srcIdx >= limit || srcIdx < 0 {
-			setSlotNil(&arr[regv+i])
-		} else {
-			arr[regv+i] = arr[srcIdx]
+	if n >= 16 && start >= regv && regv >= 0 && n <= limit-start {
+		copy(arr[regv:newSize], arr[start:start+n])
+	} else {
+		for i := 0; i < n; i++ {
+			srcIdx := start + i
+			if srcIdx >= limit || srcIdx < 0 {
+				setSlotNil(&arr[regv+i])
+			} else {
+				arr[regv+i] = arr[srcIdx]
+			}
 		}
 	}
 	oldtop := rg.top
@@ -486,7 +554,7 @@ func newGlobal() *Global {
 		Registry:   newLTable(0, 32),
 		Global:     newLTable(0, 64),
 		builtinMts: [9]LValue{LNil, LNil, LNil, LNil, LNil, LNil, LNil, LNil, LNil},
-		tempFiles:  make([]*os.File, 0, 10),
+		tempFiles:  nil,
 	}
 }
 
@@ -635,11 +703,14 @@ func (g *Global) setBuiltinMt(typ LValueType, mt LValue) {
 }
 
 func (ls *LState) debugFrame(dbg *Debug) *callFrame {
-	if dbg == nil {
+	if dbg == nil || ls.stack == nil {
 		return nil
 	}
-	if dbg.hasFrame && dbg.frameIdx >= 0 && dbg.frameIdx < ls.stack.sp {
-		return &ls.stack.array[dbg.frameIdx]
+	if dbg.hasFrame {
+		if dbg.frameIdx >= 0 && dbg.frameIdx < ls.stack.sp {
+			return &ls.stack.array[dbg.frameIdx]
+		}
+		return nil
 	}
 	return dbg.frame
 }
@@ -674,7 +745,10 @@ func (ls *LState) stackTrace(level int) string {
 	if ls.currentFrame != nil {
 		i := 0
 		for dbg, ok := ls.GetStack(i); ok; dbg, ok = ls.GetStack(i) {
-			cf := dbg.frame
+			cf := ls.debugFrame(dbg)
+			if cf == nil {
+				break
+			}
 			buf = append(buf, fmt.Sprintf("\t%v in %v", ls.Where(i), ls.formattedFrameFuncName(cf)))
 			if !cf.Fn.IsG && cf.TailCall > 0 {
 				for tc := cf.TailCall; tc > 0; tc-- {
@@ -1311,11 +1385,30 @@ func (ls *LState) IsClosed() bool {
 }
 
 func (ls *LState) Close() {
+	if ls.IsClosed() {
+		return
+	}
 	atomic.AddInt32(&ls.stop, 1)
-	for _, file := range ls.G.tempFiles {
-		// ignore errors in these operations
-		file.Close()
-		os.Remove(file.Name())
+	ls.closeUpvalues(0)
+	ls.currentFrame = nil
+	if ls.reg != nil {
+		ls.reg.SetTop(0)
+	}
+	ls.kill()
+	if ls.G != nil && ls == ls.G.MainThread {
+		for _, lf := range ls.G.tempFiles {
+			if lf == nil {
+				continue
+			}
+			path := lf.tempPath
+			if !lf.closed {
+				_, _ = closeFileResources(lf)
+			}
+			if path != "" {
+				_ = os.Remove(path)
+			}
+		}
+		ls.G.tempFiles = nil
 	}
 	ls.ic = &emptyFieldIC
 	ls.stack.FreeAll()
@@ -1548,9 +1641,24 @@ func (ls *LState) CreateTable(acap, hcap int) *LTable {
 // NewThread returns a new LState that shares with the original state all global objects.
 // If the original state has context.Context, the new state has a new child context of the original state and this function returns its cancel function.
 func (ls *LState) NewThread() (*LState, context.CancelFunc) {
-	thread := newLState(ls.Options)
-	thread.G = ls.G
-	thread.Env = ls.Env
+	thread := &LState{
+		G:       ls.G,
+		Parent:  nil,
+		Env:     ls.Env,
+		Panic:   panicWithTraceback,
+		Dead:    false,
+		Options: ls.Options,
+
+		stop:         0,
+		currentFrame: nil,
+		wrapped:      false,
+		uvcache:      nil,
+		hasErrorFunc: false,
+		ctx:          nil,
+		ic:           &emptyFieldIC,
+	}
+	thread.stack = newAutoGrowingCallFrameStack(ls.Options.CallStackSize)
+	thread.reg = newThreadRegistry(thread, ls.Options)
 	var f context.CancelFunc = nil
 	if ls.ctx != nil {
 		thread.ctx, f = context.WithCancel(ls.ctx)
@@ -1694,6 +1802,9 @@ func (ls *LState) Error(lv LValue, level int) {
 func (ls *LState) GetInfo(what string, dbg *Debug, fn LValue) (LValue, error) {
 	frame := ls.debugFrame(dbg)
 	if !strings.HasPrefix(what, ">") {
+		if frame == nil || frame.Fn == nil {
+			return LNil, newApiErrorS(ApiErrorRun, "can not get debug info(invalid debug frame)")
+		}
 		fn = frame.Fn
 	} else {
 		what = what[1:]
@@ -1757,10 +1868,10 @@ func (ls *LState) GetStack(level int) (*Debug, bool) {
 	}
 
 	if level == 0 && frame != nil {
-		return &Debug{frame: frame, frameIdx: frame.Idx, hasFrame: true}, true
-	} else if level < 0 && ls.stack.Sp() > 0 {
+		return &Debug{frameIdx: frame.Idx, hasFrame: true}, true
+	} else if level < 0 && ls.stack != nil && ls.stack.Sp() > 0 {
 		f := ls.stack.At(0)
-		return &Debug{frame: f, frameIdx: f.Idx, hasFrame: true}, true
+		return &Debug{frameIdx: f.Idx, hasFrame: true}, true
 	}
 	return &Debug{}, false
 }
@@ -2144,7 +2255,7 @@ func (ls *LState) isNormalThread(th *LState) bool {
 
 func (ls *LState) Status(th *LState) string {
 	status := "suspended"
-	if th.Dead {
+	if th == nil || th.Dead || th.IsClosed() {
 		status = "dead"
 	} else if ls.G.CurrentThread == th {
 		status = "running"
@@ -2155,10 +2266,19 @@ func (ls *LState) Status(th *LState) string {
 }
 
 func (ls *LState) Resume(th *LState, fn *LFunction, args ...LValue) (st ResumeState, err error, ret []LValue) {
+	if th == nil {
+		return ResumeError, newApiErrorS(ApiErrorRun, "can not resume a nil thread"), nil
+	}
+	if ls.IsClosed() || (ls.G != nil && ls.G.MainThread != nil && ls.G.MainThread.IsClosed()) {
+		return ResumeError, newApiErrorS(ApiErrorRun, "can not resume from a closed state"), nil
+	}
+	if ls.G == nil || th.G == nil || th.G != ls.G {
+		return ResumeError, newApiErrorS(ApiErrorRun, "can not resume a thread from a different state"), nil
+	}
 	if ls.G.CurrentThread == th || ls == th {
 		return ResumeError, newApiErrorS(ApiErrorRun, "can not resume a running thread"), nil
 	}
-	if th.Dead {
+	if th.Dead || th.IsClosed() {
 		return ResumeError, newApiErrorS(ApiErrorRun, "can not resume a dead thread"), nil
 	}
 	if ls.isNormalThread(th) {
@@ -2214,14 +2334,32 @@ func (ls *LState) Resume(th *LState, fn *LFunction, args ...LValue) (st ResumeSt
 			th.currentFrame = cf
 			th.Panic = panicWithoutTraceback
 			th.SetTop(0)
-			for _, arg := range args {
-				th.Push(arg)
+			if n := len(args); n > 0 {
+				req := th.reg.top + n
+				if !cf.Fn.IsG && cf.Fn.Proto != nil {
+					if frameReq := cf.LocalBase + int(cf.Fn.Proto.NumUsedRegisters); frameReq > req {
+						req = frameReq
+					}
+				}
+				th.reg.checkSize(req)
+				arr := th.reg.array
+				top := th.reg.top
+				for i, arg := range args {
+					arr[top+i] = valFromLValue(arg)
+				}
+				th.reg.top = top + n
 			}
 			cf.NArgs = len(args)
 			th.initCallFrame(cf)
 		} else {
-			for _, arg := range args {
-				th.Push(arg)
+			if n := len(args); n > 0 {
+				th.reg.checkSize(th.reg.top + n)
+				arr := th.reg.array
+				top := th.reg.top
+				for i, arg := range args {
+					arr[top+i] = valFromLValue(arg)
+				}
+				th.reg.top = top + n
 			}
 			th.adjustResumeTop()
 		}
@@ -2265,12 +2403,25 @@ func (ls *LState) XMoveTo(other *LState, n int) {
 	if n <= 0 {
 		return
 	}
-	other.reg.checkSize(other.reg.top + n)
-	base := ls.currentLocalBase()
-	for i := n; i > 0; i-- {
-		other.reg.PushV(ls.reg.array[base+top-i])
+	dstReg := other.reg
+	dstTop := dstReg.top
+	dstReg.checkSize(dstTop + n)
+	srcReg := ls.reg
+	srcStart := ls.currentLocalBase() + top - n
+	srcEnd := srcStart + n
+	srcArr := srcReg.array
+	dstArr := dstReg.array
+	if n == 1 {
+		dstArr[dstTop] = srcArr[srcStart]
+		setSlotNil(&srcArr[srcStart])
+	} else {
+		copy(dstArr[dstTop:dstTop+n], srcArr[srcStart:srcEnd])
+		for i := srcStart; i < srcEnd; i++ {
+			setSlotNil(&srcArr[i])
+		}
 	}
-	ls.SetTop(top - n)
+	dstReg.top = dstTop + n
+	srcReg.top = srcStart
 }
 
 /* }}} */

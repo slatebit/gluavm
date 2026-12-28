@@ -471,15 +471,39 @@ func baseType(L *LState) int {
 func baseUnpack(L *LState) int {
 	tb := L.CheckTable(1)
 	start := L.OptInt(2, 1)
-	end := L.OptInt(3, tb.Len())
-	for i := start; i <= end; i++ {
-		L.Push(tb.RawGetInt(i))
+	var end int
+	if L.GetTop() >= 3 && !L.getV(3).isNil() {
+		end = L.CheckInt(3)
+	} else {
+		end = tb.Len()
 	}
-	ret := end - start + 1
-	if ret < 0 {
+	if start > end {
 		return 0
 	}
-	return ret
+	reg := L.reg
+	gap := uint(end) - uint(start)
+	maxCap := cap(reg.array)
+	if reg.maxSize > maxCap {
+		maxCap = reg.maxSize
+	}
+	room := maxCap - reg.top
+	if room <= 0 || gap >= uint(room) {
+		reg.handler.registryOverflow()
+		return 0
+	}
+	n := int(gap) + 1
+	top := reg.top
+	reg.checkSize(top + n)
+	dst := reg.array[top : top+n]
+	if start >= 1 && end <= len(tb.array) {
+		copy(dst, tb.array[start-1:end])
+	} else {
+		for j := 0; j < n; j++ {
+			dst[j] = tb.rawGetIntV(start + j)
+		}
+	}
+	reg.top = top + n
+	return n
 }
 
 func baseXPCall(L *LState) int {

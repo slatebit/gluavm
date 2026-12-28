@@ -333,6 +333,17 @@ func callGFunction(L *LState, tailcall bool) bool {
 		for i := reg.top; i < oldtop; i++ {
 			setSlotNil(&arr[i])
 		}
+	} else if wantret == 2 && gfnret >= 2 && gfnret <= reg.top && retBase+2 <= cap(reg.array) {
+		oldtop := reg.top
+		arr := reg.array
+		src := oldtop - gfnret
+		v0, v1 := arr[src], arr[src+1]
+		arr[retBase] = v0
+		arr[retBase+1] = v1
+		reg.top = retBase + 2
+		for i := reg.top; i < oldtop; i++ {
+			setSlotNil(&arr[i])
+		}
 	} else if wantret == 0 {
 		oldtop := reg.top
 		arr := reg.array

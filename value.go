@@ -3,7 +3,6 @@ package lua
 import (
 	"context"
 	"fmt"
-	"os"
 )
 
 type LValueType int
@@ -203,7 +202,7 @@ type Global struct {
 
 	builtinMts [9]LValue
 	extMts     map[LValueType]LValue
-	tempFiles  []*os.File
+	tempFiles  []*lFile
 	shapePool  *shapePool
 	gccount    int32
 }

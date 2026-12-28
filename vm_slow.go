@@ -1341,6 +1341,10 @@ func opLeSlowV(L *LState, lhs, rhs tvalue) bool {
 }
 
 func luaModulo(lhs, rhs LNumber) LNumber {
+	x, y := int32(lhs), int32(rhs)
+	if x >= 0 && y > 0 && LNumber(x) == lhs && LNumber(y) == rhs {
+		return LNumber(x % y)
+	}
 	flhs := float64(lhs)
 	frhs := float64(rhs)
 	v := math.Mod(flhs, frhs)
