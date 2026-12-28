@@ -1017,3 +1017,54 @@ func BenchmarkVM_SameShapeMixedIndex1to4(b *testing.B) {
 		end
 	`, nil)
 }
+
+func BenchmarkVM_GenericForFieldIPairs(b *testing.B) {
+	runBenchLua(b, `
+		local node = { children = { 1, 2, 3, 4 } }
+		function run()
+			local s = 0
+			for iter = 1, 1000 do
+				for _, v in ipairs(node.children) do
+					s = s + v
+				end
+			end
+			return s
+		end
+		assert(run() == 10000)
+	`, nil)
+}
+
+func BenchmarkVM_CallMultiRet2(b *testing.B) {
+	runBenchLua(b, `
+		local function pair(a, b)
+			return a + 1, b + 2
+		end
+		function run()
+			local x, y = 0, 0
+			for i = 1, 1000 do
+				x, y = pair(x, y)
+			end
+			return x + y
+		end
+		assert(run() == 3000)
+	`, nil)
+}
+
+func BenchmarkVM_CallMultiRet3(b *testing.B) {
+	runBenchLua(b, `
+		local function vsub(a, b)
+			return a[1] - b[1], a[2] - b[2], a[3] - b[3]
+		end
+		local p = { 3.5, 4.5, 5.5 }
+		local q = { 1.2, 2.3, 3.4 }
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				local vx, vy, vz = vsub(p, q)
+				s = s + vx + vy + vz
+			end
+			return s
+		end
+		assert(math.abs(run() - 6600) < 1e-6)
+	`, nil)
+}

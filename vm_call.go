@@ -152,20 +152,33 @@ func opReturnSlowV(L *LState, cf *callFrame, RA, B, baseSp int) (bool, []tvalue,
 	popIdx := stack.sp - 1
 	isLast := popIdx == baseSp || popIdx == 0
 
-	nret := B - 1
-	if B == 0 {
-		nret = oldTop - RA
+	// Fast path for exact-match fixed multi-return (e.g. local x, y = f(); local vx, vy, vz = vsub(...)).
+	if wantRet >= 2 && B == wantRet+1 && retBase <= RA && RA+wantRet <= oldTop && oldTop <= len(reg.array) {
+		regArr := reg.array
+		for i := 0; i < wantRet; i++ {
+			regArr[retBase+i] = regArr[RA+i]
+		}
+		for i := retBase + wantRet; i < oldTop; i++ {
+			setSlotNil(&regArr[i])
+		}
+		reg.top = retBase + wantRet
+	} else {
+		nret := B - 1
+		if B == 0 {
+			nret = oldTop - RA
+		}
+		n := wantRet
+		if wantRet == MultRet {
+			n = nret
+		}
+		// Keep frame intact while copyReturnValues runs because reg.resize may raise
+		// a registry overflow error whose traceback inspects L.currentFrame.
+		copyReturnValues(L, retBase, RA, n, B)
 	}
-	n := wantRet
-	if wantRet == MultRet {
-		n = nret
-	}
-	// Keep frame intact while copyReturnValues runs because reg.resize may raise
-	// a registry overflow error whose traceback inspects L.currentFrame.
-	copyReturnValues(L, retBase, RA, n, B)
 	regArr := reg.array
-	stack.array[popIdx].Fn = nil
-	stack.array[popIdx].Parent = nil
+	popped := &stack.array[popIdx]
+	popped.Fn = nil
+	popped.Parent = nil
 	stack.sp = popIdx
 	if popIdx == 0 {
 		L.currentFrame = nil

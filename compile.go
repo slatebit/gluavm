@@ -1356,12 +1356,13 @@ func compileNumberForStmt(context *funcContext, stmt *ast.NumberForStmt) { // {{
 
 	reg = context.RegTop()
 	rstep := context.RegisterLocalVar("(for step)")
-	if stmt.Step == nil {
-		stmt.Step = &ast.NumberExpr{Value: "1"}
-		stmt.Step.SetLine(sline(stmt.Init))
+	stepExpr := stmt.Step
+	if stepExpr == nil {
+		stepExpr = &ast.NumberExpr{Value: "1"}
+		stepExpr.SetLine(sline(stmt.Init))
 	}
 	ecupdate(ec, ecLocal, rstep, 0)
-	compileExpr(context, reg, stmt.Step, ec)
+	compileExpr(context, reg, stepExpr, ec)
 
 	code.AddASbx(OP_FORPREP, rindex, 0, sline(stmt))
 
@@ -1496,6 +1497,15 @@ func compileExpr(context *funcContext, reg int, expr ast.Expr, ec *expcontext) i
 		opcode := OP_GETTABLE
 		if _, ok := ex.Key.(*ast.StringExpr); ok {
 			opcode = OP_GETTABLEKS
+			if !opIsK(c) {
+				// Preserve the LOADK slot write (e.g. generic-for hidden slots visible to
+				// debug.getlocal) while still encoding the RK constant so GETTABLEKS hits IC.
+				if last := code.Last(); opGetOpCode(last) == OP_LOADK && opGetArgA(last) == c {
+					if cindex := opGetArgBx(last); cindex <= opMaxIndexRk {
+						c = opRkAsk(cindex)
+					}
+				}
+			}
 		}
 		code.AddABC(opcode, a, b, c, sline(ex))
 		return sused
@@ -1589,8 +1599,7 @@ func constFold(exp ast.Expr) ast.Expr { // {{{
 			return expr
 		}
 	case *ast.UnaryMinusOpExpr:
-		expr.Expr = constFold(expr.Expr)
-		if value, ok := lnumberValue(expr.Expr); ok {
+		if value, ok := lnumberValue(constFold(expr.Expr)); ok {
 			return &constLValueExpr{Value: LNumber(-value)}
 		}
 		return expr
@@ -2444,7 +2453,8 @@ func patchCode(context *funcContext) { // {{{
 	if np := int(context.Proto.NumParameters); np > 1 {
 		maxreg = np
 	}
-	moven := 0
+	prevMove := false
+	hasConsecMove := false
 	code := context.Code.List()
 	nConsts := len(context.Proto.Constants)
 	for pc := 0; pc < len(code); pc++ {
@@ -2452,15 +2462,11 @@ func patchCode(context *funcContext) { // {{{
 		curop := opGetOpCode(inst)
 		switch curop {
 		case OP_CLOSURE:
-			if moven > 1 {
-				context.Code.SetOpCode(pc-moven, OP_MOVEN)
-				context.Code.SetC(pc-moven, intMin(moven-1, opMaxArgsC))
-			}
 			pc += int(context.Proto.FunctionPrototypes[opGetArgBx(inst)].NumUpvalues)
 			if reg := opGetArgA(inst); reg > maxreg {
 				maxreg = reg
 			}
-			moven = 0
+			prevMove = false
 			continue
 		case OP_ADD, OP_SUB, OP_MUL, OP_DIV:
 			if reg := opGetArgA(inst); reg > maxreg {
@@ -2589,11 +2595,7 @@ func patchCode(context *funcContext) { // {{{
 				maxreg = reg
 			}
 			if opGetArgC(inst) == 0 {
-				if moven > 1 {
-					context.Code.SetOpCode(pc-moven, OP_MOVEN)
-					context.Code.SetC(pc-moven, intMin(moven-1, opMaxArgsC))
-				}
-				moven = 0
+				prevMove = false
 				pc++
 				continue
 			}
@@ -2622,8 +2624,8 @@ func patchCode(context *funcContext) { // {{{
 			if a > maxreg {
 				maxreg = a
 			}
-			if bx < len(context.Proto.recordSpecs) && context.Proto.recordSpecs[bx].mode == recModeBatch {
-				if top := a + int(context.Proto.recordSpecs[bx].shape.depth); top > maxreg {
+			if bx < len(context.Proto.RecordLayouts) && context.Proto.RecordLayouts[bx].Mode == recModeBatch {
+				if top := a + len(context.Proto.RecordLayouts[bx].Keys); top > maxreg {
 					maxreg = top
 				}
 			}
@@ -2676,16 +2678,17 @@ func patchCode(context *funcContext) { // {{{
 			}
 		}
 
-		// bulk move optimization(reducing op dipatch costs)
 		if curop == OP_MOVE {
-			moven++
-		} else {
-			if moven > 1 {
-				context.Code.SetOpCode(pc-moven, OP_MOVEN)
-				context.Code.SetC(pc-moven, intMin(moven-1, opMaxArgsC))
+			if prevMove {
+				hasConsecMove = true
 			}
-			moven = 0
+			prevMove = true
+		} else {
+			prevMove = false
 		}
+	}
+	if hasConsecMove {
+		packMoveNSafe(context.Code, context.Proto)
 	}
 	maxreg++
 	if maxreg > 255 {
@@ -2693,6 +2696,80 @@ func patchCode(context *funcContext) { // {{{
 	}
 	context.Proto.NumUsedRegisters = uint8(maxreg)
 } // }}}
+
+// packMoveNSafe fuses runs of consecutive OP_MOVE instructions into OP_MOVEN
+// while ensuring no branch/skip target lands inside a fused run and skipping
+// OP_CLOSURE upvalue descriptors and OP_SETLIST C==0 extra count words.
+func packMoveNSafe(cs *codeStore, proto *FunctionProto) {
+	code := cs.List()
+	n := len(code)
+	var stackBuf [256]bool
+	var isTarget []bool
+	if n <= len(stackBuf) {
+		isTarget = stackBuf[:n]
+	} else {
+		isTarget = make([]bool, n)
+	}
+	for pc := 0; pc < n; pc++ {
+		inst := code[pc]
+		switch opGetOpCode(inst) {
+		case OP_CLOSURE:
+			pc += int(proto.FunctionPrototypes[opGetArgBx(inst)].NumUpvalues)
+		case OP_SETLIST:
+			if opGetArgC(inst) == 0 {
+				pc++
+			}
+		case OP_JMP, OP_FORPREP, OP_FORLOOP:
+			if tgt := pc + 1 + opGetArgSbx(inst); tgt >= 0 && tgt < n {
+				isTarget[tgt] = true
+			}
+		case OP_LOADBOOL:
+			if opGetArgC(inst) != 0 && pc+2 < n {
+				isTarget[pc+2] = true
+			}
+		case OP_EQ, OP_LT, OP_LE, OP_LTVN, OP_LEVN, OP_TEST, OP_TESTSET, OP_TFORLOOP:
+			if pc+2 < n {
+				isTarget[pc+2] = true
+			}
+		}
+	}
+	runStart := -1
+	runLen := 0
+	flush := func() {
+		if runLen > 1 {
+			cs.SetOpCode(runStart, OP_MOVEN)
+			cs.SetC(runStart, runLen-1)
+		}
+		runStart = -1
+		runLen = 0
+	}
+	for pc := 0; pc < n; pc++ {
+		inst := code[pc]
+		op := opGetOpCode(inst)
+		if op == OP_CLOSURE {
+			flush()
+			pc += int(proto.FunctionPrototypes[opGetArgBx(inst)].NumUpvalues)
+			continue
+		}
+		if op == OP_SETLIST && opGetArgC(inst) == 0 {
+			flush()
+			pc++
+			continue
+		}
+		if op == OP_MOVE {
+			if runLen > 0 && (isTarget[pc] || runLen >= opMaxArgsC+1) {
+				flush()
+			}
+			if runLen == 0 {
+				runStart = pc
+			}
+			runLen++
+		} else {
+			flush()
+		}
+	}
+	flush()
+}
 
 func Compile(chunk []ast.Stmt, name string) (proto *FunctionProto, err error) { // {{{
 	defer func() {
