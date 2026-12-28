@@ -84,7 +84,7 @@ func baseAssert(L *LState) int {
 
 func baseCollectGarbage(L *LState) int {
 	if L.ic != nil && L.ic != &emptyFieldIC {
-		*L.ic = [fieldICSize]fieldIC{}
+		*L.ic = fieldICTable{}
 	}
 	if L.stack != nil {
 		L.stack.clearUnused()

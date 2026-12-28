@@ -32,6 +32,9 @@ func TestShapeStructSizes(t *testing.T) {
 		if got := unsafe.Sizeof(dynShapeNode{}); got != 32 {
 			t.Fatalf("dynShapeNode size = %d, want 32", got)
 		}
+		if got := unsafe.Sizeof(LState{}); got != 352 {
+			t.Fatalf("LState size = %d, want 352", got)
+		}
 		if got := unsafe.Sizeof(shapeStorage4{}); got > 112 {
 			t.Fatalf("shapeStorage4 size = %d, want <= 112", got)
 		}
@@ -44,6 +47,13 @@ func TestShapeStructSizes(t *testing.T) {
 		if got := unsafe.Sizeof(shapeStorage32{}); got > 576 {
 			t.Fatalf("shapeStorage32 size = %d, want <= 576", got)
 		}
+	} else {
+		if got := unsafe.Sizeof(LState{}); got != 216 {
+			t.Fatalf("32-bit LState size = %d, want 216", got)
+		}
+	}
+	if got := unsafe.Offsetof(fieldICTable{}.entries); got != 0 {
+		t.Fatalf("fieldICTable.entries offset = %d, want 0", got)
 	}
 }
 
@@ -462,9 +472,9 @@ func TestShapePolymorphicICAndDictCoexistence(t *testing.T) {
 	}
 
 	// Ensure shared emptyFieldIC was never mutated.
-	for i := range emptyFieldIC {
-		if emptyFieldIC[i] != (fieldIC{}) {
-			t.Fatalf("emptyFieldIC[%d] was mutated: %+v", i, emptyFieldIC[i])
+	for i := range emptyFieldIC.entries {
+		if emptyFieldIC.entries[i] != (fieldIC{}) || emptyFieldIC.aux[i] != 0 {
+			t.Fatalf("emptyFieldIC[%d] was mutated: entry=%+v aux=%d", i, emptyFieldIC.entries[i], emptyFieldIC.aux[i])
 		}
 	}
 }
@@ -754,9 +764,9 @@ func TestShapeCompilerBoundaries(t *testing.T) {
 		}
 		runProto := Lenv.GetGlobal("runEnv").(*LFunction).Proto
 		getICs, setICs := 0, 0
-		for i := range Lenv.ic {
-			ic := &Lenv.ic[i]
-			if (ic.data&icFlagShape) != 0 && ic.protoID == runProto.icID && ic.a == envRec.record.shapeID {
+		for i := range Lenv.ic.entries {
+			ic := &Lenv.ic.entries[i]
+			if (ic.data&icModeMask) == icModeShape && ic.protoID == runProto.icID && ic.a == envRec.record.shapeID {
 				inst := runProto.Code[ic.pc-1]
 				switch opGetOpCode(inst) {
 				case OP_GETGLOBAL:
@@ -1074,9 +1084,9 @@ func TestShape2WayICToggle(t *testing.T) {
 	idC := L.Get(-1).(*LTable).record.shapeID
 	L.Pop(2)
 	foundPair := false
-	for i := range L.ic {
-		ic := &L.ic[i]
-		if (ic.data&icFlagShape) != 0 &&
+	for i := range L.ic.entries {
+		ic := &L.ic.entries[i]
+		if (ic.data&icModeMask) == icModeShape &&
 			((ic.a == idB && ic.b == idC) || (ic.a == idC && ic.b == idB)) {
 			foundPair = true
 			break
@@ -1222,9 +1232,9 @@ func TestShapePhase2MustBeNilAndOwnNilIC(t *testing.T) {
 		sid := tbl.record.shapeID
 		foundOpt := false
 		foundMiss := false
-		for i := range L.ic {
-			ic := &L.ic[i]
-			if (ic.data & icFlagShape) == 0 {
+		for i := range L.ic.entries {
+			ic := &L.ic.entries[i]
+			if (ic.data & icModeMask) != icModeShape {
 				continue
 			}
 			if ic.protoID == readOptFn.Proto.icID && ic.a == sid {
@@ -2129,9 +2139,9 @@ func TestShapePhase2DynamicTransitions(t *testing.T) {
 		}
 		setZFn := Ltr.Get(-1).(*LFunction)
 		foundTrans := false
-		for i := range Ltr.ic {
-			ic := &Ltr.ic[i]
-			if ic.protoID == setZFn.Proto.icID && (ic.data&icFlagTransition) != 0 {
+		for i := range Ltr.ic.entries {
+			ic := &Ltr.ic.entries[i]
+			if ic.protoID == setZFn.Proto.icID && (ic.data&icModeMask) == icModeTransition {
 				foundTrans = true
 				break
 			}
@@ -2419,6 +2429,1975 @@ func TestShapePhase2Differential(t *testing.T) {
 		if shapeOut != dictOut {
 			t.Fatalf("case %d mismatch (useEmpty=%v useMT=%v useGob=%v):\nshape=%s\ndict =%s\nsrc:\n%s",
 				tc, useEmpty, useMT, useGob, shapeOut, dictOut, gen(false))
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: 2-way Proto Method IC, _G Fast Path, and MaxTableGetLoop Guards
+// ---------------------------------------------------------------------------
+
+func TestProtoICMonoPolyAndGetKS(t *testing.T) {
+	L := NewState()
+	defer L.Close()
+
+	// 1. Monomorphic OOP with `function Vec:dot(...)` keeps Vec as a Shape table
+	// and installs icModeProto on OP_SELF.
+	fn, err := L.LoadString(`
+		local Vec = {}
+		Vec.__index = Vec
+		function Vec:dot(other)
+			return self.x * other.x + self.y * other.y
+		end
+		local v1 = setmetatable({ x = 3, y = 4 }, Vec)
+		local v2 = setmetatable({ x = 2, y = 5 }, Vec)
+		local function run()
+			local s = 0
+			for i = 1, 20 do
+				s = s + v1:dot(v2)
+			end
+			return s
+		end
+		return run(), Vec, v1, run
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	L.Push(fn)
+	if err := L.PCall(0, 4, nil); err != nil {
+		t.Fatal(err)
+	}
+	runFn := L.Get(-1).(*LFunction)
+	v1Tbl := L.Get(-2).(*LTable)
+	vecTbl := L.Get(-3).(*LTable)
+	gotSum := L.Get(-4).(LNumber)
+	L.Pop(4)
+	if gotSum != 520 {
+		t.Fatalf("got sum = %v, want 520", gotSum)
+	}
+	if vecTbl.record == nil {
+		t.Fatalf("expected Vec defined with `function Vec:dot` to remain a Shape table")
+	}
+	if v1Tbl.record == nil {
+		t.Fatalf("expected v1 to be a Shape table")
+	}
+	wantPair := (v1Tbl.record.shapeID << 32) | vecTbl.record.shapeID
+	foundMono := false
+	for i := range L.ic.entries {
+		ic := &L.ic.entries[i]
+		if ic.protoID == runFn.Proto.icID && (ic.data&icModeMask) == icModeProto && ic.a == wantPair && ic.b == 0 {
+			foundMono = true
+			break
+		}
+	}
+	if !foundMono {
+		t.Fatalf("expected 1-way icModeProto entry for (v1, Vec) pair %x", wantPair)
+	}
+
+	// 2. Polymorphic 2-way OOP (1:1 alternating, 1:4 skewed, recursive tree) caches both pairs.
+	fn2, err := L.LoadString(`
+		local Sphere = {}
+		function Sphere:new(r)
+			self.__index = self
+			return setmetatable({ r = r }, self)
+		end
+		function Sphere:eval(k)
+			return self.r * k
+		end
+
+		local Group = {}
+		function Group:new(children)
+			self.__index = self
+			return setmetatable({ tag = 1, children = children }, self)
+		end
+		function Group:eval(k)
+			local s = 0
+			for _, c in ipairs(self.children) do
+				s = s + c:eval(k)
+			end
+			return s
+		end
+
+		local s1 = Sphere:new(2)
+		local s2 = Sphere:new(3)
+		local gLeaf = Group:new({ s1, s2 })
+		local gRoot = Group:new({ s1, gLeaf, gLeaf, gLeaf, gLeaf })
+
+		local function polyAlt(a, b)
+			local s = 0
+			local arr = { a, b }
+			for i = 1, 20 do
+				for j = 1, 2 do
+					s = s + arr[j]:eval(2)
+				end
+			end
+			return s
+		end
+
+		local altSum = polyAlt(s1, gLeaf)
+		local recSum = 0
+		for i = 1, 10 do
+			recSum = recSum + gRoot:eval(3)
+		end
+		return altSum, recSum, Sphere, Group, s1, gLeaf, polyAlt
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	L.Push(fn2)
+	if err := L.PCall(0, 7, nil); err != nil {
+		t.Fatal(err)
+	}
+	polyAltFn := L.Get(-1).(*LFunction)
+	gLeaf := L.Get(-2).(*LTable)
+	s1 := L.Get(-3).(*LTable)
+	groupMT := L.Get(-4).(*LTable)
+	sphereMT := L.Get(-5).(*LTable)
+	recSum := L.Get(-6).(LNumber)
+	altSum := L.Get(-7).(LNumber)
+	L.Pop(7)
+	if altSum != 280 {
+		t.Fatalf("altSum = %v, want 280", altSum)
+	}
+	if recSum != 660 {
+		t.Fatalf("recSum = %v, want 660", recSum)
+	}
+	if sphereMT.record == nil || groupMT.record == nil {
+		t.Fatalf("expected Sphere and Group metatables to stay Shape tables")
+	}
+	pairS := (s1.record.shapeID << 32) | sphereMT.record.shapeID
+	pairG := (gLeaf.record.shapeID << 32) | groupMT.record.shapeID
+	if pairS == pairG {
+		t.Fatalf("test setup error: expected distinct (recv, mt) pairs")
+	}
+	foundPoly2 := false
+	for i := range L.ic.entries {
+		ic := &L.ic.entries[i]
+		if ic.protoID == polyAltFn.Proto.icID && (ic.data&icModeMask) == icModeProto &&
+			((ic.a == pairS && ic.b == pairG) || (ic.a == pairG && ic.b == pairS)) {
+			foundPoly2 = true
+			break
+		}
+	}
+	if !foundPoly2 {
+		t.Fatalf("expected 2-way icModeProto entry caching both Sphere and Group pairs")
+	}
+
+	// 3. OP_GETTABLEKS inherited property caches icModeProto too.
+	fn3, err := L.LoadString(`
+		local Cfg = { DEFAULT_SPEED = 42 }
+		Cfg.__index = Cfg
+		local inst = setmetatable({ x = 1 }, Cfg)
+		local function readSpeed(o)
+			return o.DEFAULT_SPEED
+		end
+		local s = 0
+		for i = 1, 10 do
+			s = s + readSpeed(inst)
+		end
+		return s, Cfg, inst, readSpeed
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	L.Push(fn3)
+	if err := L.PCall(0, 4, nil); err != nil {
+		t.Fatal(err)
+	}
+	readSpeedFn := L.Get(-1).(*LFunction)
+	instTbl := L.Get(-2).(*LTable)
+	cfgTbl := L.Get(-3).(*LTable)
+	speedSum := L.Get(-4).(LNumber)
+	L.Pop(4)
+	if speedSum != 420 {
+		t.Fatalf("speedSum = %v, want 420", speedSum)
+	}
+	pairCfg := (instTbl.record.shapeID << 32) | cfgTbl.record.shapeID
+	foundGetKS := false
+	for i := range L.ic.entries {
+		ic := &L.ic.entries[i]
+		if ic.protoID == readSpeedFn.Proto.icID && (ic.data&icModeMask) == icModeProto && ic.a == pairCfg {
+			foundGetKS = true
+			break
+		}
+	}
+	if !foundGetKS {
+		t.Fatalf("expected OP_GETTABLEKS to install icModeProto for inherited field")
+	}
+}
+
+func TestProtoICPoly3Toggle(t *testing.T) {
+	L := NewState()
+	defer L.Close()
+
+	fn, err := L.LoadString(`
+		local A, B, C = {}, {}, {}
+		A.__index, B.__index, C.__index = A, B, C
+		function A:val() return 10 end
+		function B:val() return 20 end
+		function C:val() return 30 end
+
+		local oa = setmetatable({ a = 1 }, A)
+		local ob = setmetatable({ b = 1 }, B)
+		local oc = setmetatable({ c = 1 }, C)
+
+		local function callVal(o) return o:val() end
+
+		-- Warm with A and B, then transition permanently to B and C.
+		for i = 1, 10 do
+			assert(callVal(oa) == 10)
+			assert(callVal(ob) == 20)
+		end
+		for i = 1, 20 do
+			assert(callVal(ob) == 20)
+			assert(callVal(oc) == 30)
+		end
+		return callVal, ob, oc, B, C
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	L.Push(fn)
+	if err := L.PCall(0, 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	mtC := L.Get(-1).(*LTable)
+	mtB := L.Get(-2).(*LTable)
+	oc := L.Get(-3).(*LTable)
+	ob := L.Get(-4).(*LTable)
+	callValFn := L.Get(-5).(*LFunction)
+	L.Pop(5)
+
+	pairB := (ob.record.shapeID << 32) | mtB.record.shapeID
+	pairC := (oc.record.shapeID << 32) | mtC.record.shapeID
+	found := false
+	for i := range L.ic.entries {
+		ic := &L.ic.entries[i]
+		if ic.protoID == callValFn.Proto.icID && (ic.data&icModeMask) == icModeProto &&
+			((ic.a == pairB && ic.b == pairC) || (ic.a == pairC && ic.b == pairB)) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected 2-way Proto IC toggle to converge on {B, C} after A becomes stale")
+	}
+}
+
+func TestProtoICUpgradeHotReplaceAndPartialInvalidation(t *testing.T) {
+	L := NewState()
+	defer L.Close()
+
+	// 1. MustBeNil (single-way low-prio Shape IC) immediately upgrades to icModeProto
+	// once a self-index metatable is attached.
+	fn1, err := L.LoadString(`
+		local obj = { x = 1 }
+		local function readM(o) return o.method end
+		for i = 1, 10 do
+			assert(readM(obj) == nil)
+		end
+		local mt = {}
+		mt.__index = mt
+		function mt:method() return 42 end
+		setmetatable(obj, mt)
+		assert(readM(obj)(obj) == 42)
+		return readM, obj, mt
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	L.Push(fn1)
+	if err := L.PCall(0, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	mt1 := L.Get(-1).(*LTable)
+	obj1 := L.Get(-2).(*LTable)
+	readM1 := L.Get(-3).(*LFunction)
+	L.Pop(3)
+	pair1 := (obj1.record.shapeID << 32) | mt1.record.shapeID
+	upgraded := false
+	for i := range L.ic.entries {
+		ic := &L.ic.entries[i]
+		if ic.protoID == readM1.Proto.icID && (ic.data&icModeMask) == icModeProto && ic.a == pair1 {
+			upgraded = true
+			break
+		}
+	}
+	if !upgraded {
+		t.Fatalf("expected single-way MustBeNil site to immediately upgrade to icModeProto")
+	}
+
+	// 2. Hot method overwrite -> immediate visibility; method deletion -> bounded 4-miss
+	// downgrade to MustBeNil; method restoration -> immediate re-promotion to icModeProto.
+	fn2, err := L.LoadString(`
+		local M = {}
+		M.__index = M
+		function M:run() return 1 end
+		local o = setmetatable({ x = 1 }, M)
+		local function getRun(x) return x.run end
+		for i = 1, 10 do
+			assert(getRun(o)(o) == 1)
+		end
+		M.run = function(self) return 2 end
+		assert(getRun(o)(o) == 2)
+		M.run = nil
+		return getRun, o, M
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	L.Push(fn2)
+	if err := L.PCall(0, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	m2 := L.Get(-1).(*LTable)
+	o2 := L.Get(-2).(*LTable)
+	getRun2 := L.Get(-3).(*LFunction)
+	L.Pop(3)
+	// Misses 1..3 return nil accurately while bounded hysteresis preserves Proto;
+	// miss 4 cleanly downgrades the 1-way Proto IC to MustBeNil.
+	hasProtoMode := func(protoID uint64) bool {
+		for i := range L.ic.entries {
+			ic := &L.ic.entries[i]
+			if ic.protoID == protoID && (ic.data&icModeMask) == icModeProto {
+				return true
+			}
+		}
+		return false
+	}
+	for miss := 1; miss <= 4; miss++ {
+		L.Push(getRun2)
+		L.Push(o2)
+		if err := L.PCall(1, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		if L.Get(-1) != LNil {
+			t.Fatalf("deletion miss %d returned %v, want nil", miss, L.Get(-1))
+		}
+		L.Pop(1)
+		if miss <= 3 && !hasProtoMode(getRun2.Proto.icID) {
+			t.Fatalf("expected Proto IC preserved through miss %d of 4-miss hysteresis", miss)
+		}
+	}
+	downgraded := false
+	for i := range L.ic.entries {
+		ic := &L.ic.entries[i]
+		if ic.protoID == getRun2.Proto.icID && (ic.data&icModeMask) == icModeShape &&
+			ic.a == o2.record.shapeID && (ic.data&icSlotMask) == icSlotMissing &&
+			(ic.data&icShapeProtoDemoted) != 0 {
+			downgraded = true
+			break
+		}
+	}
+	if !downgraded {
+		t.Fatalf("expected 1-way Proto IC to downgrade to demoted MustBeNil on 4th miss after method deletion")
+	}
+	// Restore M.run and verify demoted MustBeNil waits 4 calls before re-promoting to icModeProto
+	// (preventing 1:4 same-layout churn), while returning the restored method immediately on call 1.
+	m2.RawSetString("run", L.NewFunction(func(L *LState) int {
+		L.Push(LNumber(3))
+		return 1
+	}))
+	for rep := 1; rep <= 4; rep++ {
+		L.Push(getRun2)
+		L.Push(o2)
+		if err := L.PCall(1, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		restoredFn := L.Get(-1)
+		L.Pop(1)
+		L.Push(restoredFn)
+		L.Push(o2)
+		if err := L.PCall(1, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := L.Get(-1); got != LNumber(3) {
+			t.Fatalf("restored method rep %d returned %v, want 3", rep, got)
+		}
+		L.Pop(1)
+		if rep <= 3 && hasProtoMode(getRun2.Proto.icID) {
+			t.Fatalf("expected demoted MustBeNil to hold off re-promotion on rep %d/4", rep)
+		}
+	}
+	pair2 := (o2.record.shapeID << 32) | m2.record.shapeID
+	repromoted := false
+	for i := range L.ic.entries {
+		ic := &L.ic.entries[i]
+		if ic.protoID == getRun2.Proto.icID && (ic.data&icModeMask) == icModeProto && ic.a == pair2 {
+			repromoted = true
+			break
+		}
+	}
+	if !repromoted {
+		t.Fatalf("expected demoted MustBeNil to re-promote to icModeProto on 4th restored call")
+	}
+
+	// 3. Partial way invalidation on a 2-way Proto IC: deleting way 0 preserves way 1 (and vice versa) on miss 4.
+	for _, deleteWay := range []int{0, 1} {
+		L2 := NewState()
+		fn3, err := L2.LoadString(`
+			local A, B = {}, {}
+			A.__index, B.__index = A, B
+			function A:run() return 11 end
+			function B:run() return 22 end
+			local oa = setmetatable({ a = 1 }, A)
+			local ob = setmetatable({ b = 2 }, B)
+			local function get(x) return x.run end
+			for i = 1, 10 do
+				assert(get(oa)(oa) == 11)
+				assert(get(ob)(ob) == 22)
+			end
+			return get, oa, ob, A, B
+		`)
+		if err != nil {
+			L2.Close()
+			t.Fatal(err)
+		}
+		L2.Push(fn3)
+		if err := L2.PCall(0, 5, nil); err != nil {
+			L2.Close()
+			t.Fatal(err)
+		}
+		mtB := L2.Get(-1).(*LTable)
+		mtA := L2.Get(-2).(*LTable)
+		ob := L2.Get(-3).(*LTable)
+		oa := L2.Get(-4).(*LTable)
+		getFn := L2.Get(-5).(*LFunction)
+		L2.Pop(5)
+
+		var targetObj, targetMT, survivorObj, survivorMT *LTable
+		if deleteWay == 0 {
+			targetObj, targetMT = oa, mtA
+			survivorObj, survivorMT = ob, mtB
+		} else {
+			targetObj, targetMT = ob, mtB
+			survivorObj, survivorMT = oa, mtA
+		}
+		targetMT.RawSetString("run", LNil)
+		for miss := 1; miss <= 4; miss++ {
+			L2.Push(getFn)
+			L2.Push(targetObj)
+			if err := L2.PCall(1, 1, nil); err != nil {
+				L2.Close()
+				t.Fatal(err)
+			}
+			if L2.Get(-1) != LNil {
+				L2.Close()
+				t.Fatalf("deleteWay=%d miss %d: expected nil after deleting method", deleteWay, miss)
+			}
+			L2.Pop(1)
+		}
+		survivorPair := (survivorObj.record.shapeID << 32) | survivorMT.record.shapeID
+		preserved := false
+		for i := range L2.ic.entries {
+			ic := &L2.ic.entries[i]
+			if ic.protoID == getFn.Proto.icID && (ic.data&icModeMask) == icModeProto &&
+				ic.a == survivorPair && ic.b == 0 {
+				preserved = true
+				break
+			}
+		}
+		if !preserved {
+			L2.Close()
+			t.Fatalf("deleteWay=%d: expected surviving Proto way %x to remain in way 0 after 4th miss", deleteWay, survivorPair)
+		}
+		L2.Close()
+	}
+}
+
+func TestProtoICOwnNilAndOwnOverride(t *testing.T) {
+	L := NewState()
+	defer L.Close()
+
+	// 1. Own nil slot ({ x=1, dot=nil }) must NEVER install icModeProto, so later
+	// setting obj.dot takes effect immediately.
+	fn, err := L.LoadString(`
+		local M = {}
+		M.__index = M
+		function M:dot() return "proto" end
+		local obj = setmetatable({ x = 1, dot = nil }, M)
+		local function callDot(o) return o:dot() end
+		for i = 1, 10 do
+			assert(callDot(obj) == "proto")
+		end
+		return callDot, obj
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	L.Push(fn)
+	if err := L.PCall(0, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	obj := L.Get(-1).(*LTable)
+	callDot := L.Get(-2).(*LFunction)
+	L.Pop(2)
+	for i := range L.ic.entries {
+		ic := &L.ic.entries[i]
+		if ic.protoID == callDot.Proto.icID && (ic.data&icModeMask) == icModeProto {
+			t.Fatalf("own nil slot must never install icModeProto")
+		}
+	}
+	obj.RawSetString("dot", L.NewFunction(func(L *LState) int {
+		L.Push(LString("own"))
+		return 1
+	}))
+	L.Push(callDot)
+	L.Push(obj)
+	if err := L.PCall(1, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := L.Get(-1); got != LString("own") {
+		t.Fatalf("got %v, want own", got)
+	}
+	L.Pop(1)
+
+	// 2. Dynamically adding an own method to an object that warmed icModeProto
+	// transitions its shapeID and overrides the prototype immediately.
+	if err := L.DoString(`
+		local M = {}
+		M.__index = M
+		function M:ping() return "proto" end
+		local o = setmetatable({ x = 1 }, M)
+		local function callPing(t) return t:ping() end
+		for i = 1, 10 do
+			assert(callPing(o) == "proto")
+		end
+		o.ping = function() return "override" end
+		assert(callPing(o) == "override")
+		o.ping = nil
+		assert(callPing(o) == "proto")
+	`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProtoICMixedSitesAndNoCrossPCInterference(t *testing.T) {
+	L := NewState()
+	defer L.Close()
+
+	// 1. Mixed own-field Shape + inherited Proto at same PC (1:1, 1:4, 4:1, phase shift).
+	if err := L.DoString(`
+		local M = {}
+		M.__index = M
+		function M:run() return 1 end
+		local a = setmetatable({ x = 1 }, M)
+		local b = { x = 2, run = function(self) return 2 end }
+		local function invoke(o) return o:run() end
+		-- 1:1
+		for i = 1, 40 do
+			assert(invoke(a) == 1)
+			assert(invoke(b) == 2)
+		end
+		-- 1:4
+		for i = 1, 20 do
+			assert(invoke(a) == 1)
+			for j = 1, 4 do assert(invoke(b) == 2) end
+		end
+		-- 4:1
+		for i = 1, 20 do
+			for j = 1, 4 do assert(invoke(a) == 1) end
+			assert(invoke(b) == 2)
+		end
+		-- Phase shift to Proto
+		for i = 1, 20 do
+			assert(invoke(a) == 1)
+		end
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Dual-site Dict+Proto anti-lockout test: site A switching permanently to Proto
+	// must NOT be starved by Dict/Proto churn at site B.
+	fn, err := L.LoadString(`
+		local M = {}
+		M.__index = M
+		function M:val() return 10 end
+		local p = setmetatable({ x = 1 }, M)
+		local d = { [false] = true }
+		d.val = function() return 20 end
+		local function siteA(o) return o:val() end
+		local function siteB(o) return o:val() end
+
+		-- Prime both sites with Dictionary first.
+		assert(siteA(d) == 20)
+		assert(siteB(d) == 20)
+
+		-- Run adversarial phase pattern that would lock out a shared 2-bit tick counter.
+		for round = 1, 32 do
+			assert(siteA(p) == 10)
+			assert(siteB(p) == 10)
+			assert(siteA(p) == 10)
+			assert(siteB(p) == 10)
+			for k = 1, 4 do
+				assert(siteB(d) == 20)
+			end
+		end
+		return siteA, p, M
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	L.Push(fn)
+	if err := L.PCall(0, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	mt := L.Get(-1).(*LTable)
+	pTbl := L.Get(-2).(*LTable)
+	siteAFn := L.Get(-3).(*LFunction)
+	L.Pop(3)
+	pair := (pTbl.record.shapeID << 32) | mt.record.shapeID
+	foundA := false
+	for i := range L.ic.entries {
+		ic := &L.ic.entries[i]
+		if ic.protoID == siteAFn.Proto.icID && (ic.data&icModeMask) == icModeProto && ic.a == pair {
+			foundA = true
+			break
+		}
+	}
+	if !foundA {
+		t.Fatalf("site A failed to acquire icModeProto (cross-PC interference detected)")
+	}
+
+	// 3. Proto:Dict 1:4 ({P, D, D, D, D}) must NOT fall into a 0%-hit thrashing loop:
+	// symmetric 4-miss hysteresis keeps Dict active across single P visits so D hits.
+	fnPD, err := L.LoadString(`
+		local M = {}
+		M.__index = M
+		function M:eval() return 1 end
+		local p = setmetatable({ x = 1 }, M)
+		local d = { [false] = 2 }
+		d.eval = function(self) return 2 end
+		local function callEval(o) return o:eval() end
+		-- Prime Dict IC.
+		assert(callEval(d) == 2)
+		-- Single P visit must NOT immediately evict Dict IC.
+		assert(callEval(p) == 1)
+		return callEval, d, p
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	L.Push(fnPD)
+	if err := L.PCall(0, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	pPD := L.Get(-1).(*LTable)
+	dPD := L.Get(-2).(*LTable)
+	callEvalPD := L.Get(-3).(*LFunction)
+	L.Pop(3)
+	stillDict := false
+	for i := range L.ic.entries {
+		ic := &L.ic.entries[i]
+		if ic.protoID == callEvalPD.Proto.icID && (ic.data&icModeMask) == icModeDict && ic.a == dPD.icID {
+			stillDict = true
+			break
+		}
+	}
+	if !stillDict {
+		t.Fatalf("expected active Dict IC to survive a single Proto visit (1:4 Proto:Dict anti-thrash)")
+	}
+	// 3 more consecutive P visits (4th total) must promote cleanly to Proto IC.
+	for i := 0; i < 3; i++ {
+		L.Push(callEvalPD)
+		L.Push(pPD)
+		if err := L.PCall(1, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		L.Pop(1)
+	}
+	promotedPD := false
+	for i := range L.ic.entries {
+		ic := &L.ic.entries[i]
+		if ic.protoID == callEvalPD.Proto.icID && (ic.data&icModeMask) == icModeProto {
+			promotedPD = true
+			break
+		}
+	}
+	if !promotedPD {
+		t.Fatalf("expected 4 sustained Proto misses against Dict IC to promote to icModeProto")
+	}
+
+	// 4. Same-layout metatables with different __index instances (M self-index vs N non-self):
+	// (a) single N visit must NOT wipe Proto IC (verified immediately after getX(d), BEFORE getX(p));
+	// (b) sustained 1:4 {P, N, N, N, N} must demote on 4th N and stay in MustBeNil across single P visits.
+	fnSame, err := L.LoadString(`
+		local M = { x = 1, __index = nil }
+		M.__index = M
+		local N = { x = 2, __index = { x = 42 } }
+		local p = setmetatable({ a = 1 }, M)
+		local d = setmetatable({ a = 2 }, N)
+		local function getX(o) return o.x end
+		for i = 1, 6 do assert(getX(p) == 1) end
+		assert(getX(d) == 42)
+		return getX, p, d, M, N
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	L.Push(fnSame)
+	if err := L.PCall(0, 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	nSame := L.Get(-1).(*LTable)
+	mSame := L.Get(-2).(*LTable)
+	dSame := L.Get(-3).(*LTable)
+	pSame := L.Get(-4).(*LTable)
+	getXSame := L.Get(-5).(*LFunction)
+	L.Pop(5)
+	if mSame.record == nil || nSame.record == nil || mSame.record.shapeID != nSame.record.shapeID {
+		t.Fatalf("test setup error: expected M and N to share identical shapeID")
+	}
+	pairSame := (pSame.record.shapeID << 32) | mSame.record.shapeID
+	findSameEntry := func() *fieldIC {
+		for i := range L.ic.entries {
+			if L.ic.entries[i].protoID == getXSame.Proto.icID {
+				return &L.ic.entries[i]
+			}
+		}
+		return nil
+	}
+	icSame := findSameEntry()
+	if icSame == nil || (icSame.data&icModeMask) != icModeProto || icSame.a != pairSame {
+		t.Fatalf("expected same-shape Proto IC to survive a single non-self instance visit immediately after getX(d)")
+	}
+	// 3 more N visits (4 total) demote to MustBeNil | icShapeProtoDemoted.
+	for rep := 0; rep < 3; rep++ {
+		L.Push(getXSame)
+		L.Push(dSame)
+		if err := L.PCall(1, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		if L.Get(-1) != LNumber(42) {
+			t.Fatalf("getX(d) = %v, want 42", L.Get(-1))
+		}
+		L.Pop(1)
+	}
+	icSame = findSameEntry()
+	if icSame == nil || (icSame.data&icModeMask) != icModeShape || (icSame.data&icShapeProtoDemoted) == 0 {
+		t.Fatalf("expected 4th N visit to demote Proto IC to MustBeNil with icShapeProtoDemoted")
+	}
+	// Single P visit in a 1:4 {P, N, N, N, N} cycle must NOT immediately re-promote to icModeProto.
+	L.Push(getXSame)
+	L.Push(pSame)
+	if err := L.PCall(1, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if L.Get(-1) != LNumber(1) {
+		t.Fatalf("getX(p) = %v, want 1", L.Get(-1))
+	}
+	L.Pop(1)
+	icSame = findSameEntry()
+	if icSame == nil || (icSame.data&icModeMask) != icModeShape || (icSame.data&icShapeProtoDemoted) == 0 {
+		t.Fatalf("expected demoted MustBeNil to stay in Shape mode on single P visit (1:4 cooldown)")
+	}
+
+	// 5. Dual-site zero cross-PC interference with idxA != idxB && (idxA&15) == (idxB&15):
+	// site B churning between two Dict tables must NOT delay site A's exact 4-call promotion to Proto.
+	{
+		if err := L.DoString(`
+			MCross = {}
+			MCross.__index = MCross
+			function MCross:val() return 10 end
+			PCross = setmetatable({ x = 1 }, MCross)
+			D1Cross = { [false] = 1 }; D1Cross.val = function() return 21 end
+			D2Cross = { [false] = 2 }; D2Cross.val = function() return 22 end
+		`); err != nil {
+			t.Fatal(err)
+		}
+		pCross := L.GetGlobal("PCross")
+		d1Cross := L.GetGlobal("D1Cross")
+		d2Cross := L.GetGlobal("D2Cross")
+		findSelfIdx := func(p *FunctionProto) (uint64, bool) {
+			for pc, inst := range p.Code {
+				if opGetOpCode(inst) == OP_SELF {
+					return ((p.icID << 4) ^ p.icID ^ uint64(pc+1)) & fieldICMask, true
+				}
+			}
+			return 0, false
+		}
+		var fnA, fnB *LFunction
+		var idxA, idxB uint64
+		byMod16 := make(map[uint64]struct {
+			fn  *LFunction
+			idx uint64
+		})
+		for i := 0; i < 600 && fnB == nil; i++ {
+			f, err := L.LoadString(`local o = ...; return o:val()`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			idx, ok := findSelfIdx(f.Proto)
+			if !ok {
+				continue
+			}
+			if prev, hit := byMod16[idx&15]; hit && prev.idx != idx {
+				fnA, idxA = prev.fn, prev.idx
+				fnB, idxB = f, idx
+			} else {
+				byMod16[idx&15] = struct {
+					fn  *LFunction
+					idx uint64
+				}{f, idx}
+			}
+		}
+		if fnA == nil || fnB == nil || idxA == idxB || (idxA&15) != (idxB&15) {
+			t.Fatalf("failed to find distinct IC slots sharing low 4 bits")
+		}
+		call1 := func(f *LFunction, arg LValue) LValue {
+			L.Push(f)
+			L.Push(arg)
+			if err := L.PCall(1, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			v := L.Get(-1)
+			L.Pop(1)
+			return v
+		}
+		// Prime both sites with Dict.
+		if call1(fnA, d1Cross) != LNumber(21) || call1(fnB, d1Cross) != LNumber(21) {
+			t.Fatalf("prime failed")
+		}
+		// Interleave 3 Proto calls on A with heavy Dict-Dict churn on B (previously reset shared nibble).
+		for step := 1; step <= 4; step++ {
+			if call1(fnA, pCross) != LNumber(10) {
+				t.Fatalf("siteA step %d failed", step)
+			}
+			// Churn site B between two distinct Dict tables (triggers storeDictFieldIC every call).
+			if call1(fnB, d2Cross) != LNumber(22) || call1(fnB, d1Cross) != LNumber(21) {
+				t.Fatalf("siteB churn failed")
+			}
+			modeA := L.ic.entries[idxA].data & icModeMask
+			if step <= 3 && modeA != icModeDict {
+				t.Fatalf("siteA promoted early on step %d", step)
+			}
+			if step == 4 && modeA != icModeProto {
+				t.Fatalf("siteA failed to promote on exact 4th call (mode=%x) due to siteB churn (idxA=%d idxB=%d)", modeA, idxA, idxB)
+			}
+		}
+	}
+
+	// 6. 4:4 Proto:Dict adaptive backoff: PPPPDDDD must escalate backoff and hold mode across a 4-call burst.
+	{
+		fn44, err := L.LoadString(`
+			local M = {}
+			M.__index = M
+			function M:eval() return 1 end
+			local p = setmetatable({ x = 1 }, M)
+			local d = { [false] = 2 }
+			d.eval = function() return 2 end
+			local items = { p, p, p, p, d, d, d, d }
+			local function runOne(o) return o:eval() end
+			for iter = 1, 16 do
+				for i = 1, 8 do
+					local got = runOne(items[i])
+					assert((i <= 4 and got == 1) or (i > 4 and got == 2))
+				end
+			end
+			return runOne, p, d
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		L.Push(fn44)
+		if err := L.PCall(0, 3, nil); err != nil {
+			t.Fatal(err)
+		}
+		d44 := L.Get(-1).(*LTable)
+		p44 := L.Get(-2).(*LTable)
+		runOne44 := L.Get(-3).(*LFunction)
+		L.Pop(3)
+		var slot44 int = -1
+		for i := range L.ic.entries {
+			if L.ic.entries[i].protoID == runOne44.Proto.icID {
+				slot44 = i
+				break
+			}
+		}
+		if slot44 < 0 {
+			t.Fatalf("expected IC entry for runOne44")
+		}
+		if backoff := L.ic.aux[slot44] >> 6; backoff < 2 {
+			t.Fatalf("expected 4:4 Proto:Dict backoff level >= 2 after 16 cycles, got %d (aux=0x%02x)", backoff, L.ic.aux[slot44])
+		}
+		// Run a 4-call burst of the non-cached mode and confirm mode does NOT flip every 4 calls.
+		modeBefore := L.ic.entries[slot44].data & icModeMask
+		altArg := LValue(p44)
+		if modeBefore == icModeProto {
+			altArg = d44
+		}
+		L.ic.aux[slot44] &^= 0x3f // align start of burst
+		for i := 0; i < 4; i++ {
+			L.Push(runOne44)
+			L.Push(altArg)
+			if err := L.PCall(1, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			L.Pop(1)
+		}
+		if gotMode := L.ic.entries[slot44].data & icModeMask; gotMode != modeBefore {
+			t.Fatalf("4:4 adaptive backoff still flipped on a single 4-call burst (before=%x after=%x)", modeBefore, gotMode)
+		}
+	}
+
+	// 7. Independent per-way failure counters in 2-way icModeProto:
+	// (a) 3 fails on way 0 + 1 fail on way 1 must NOT evict way 1;
+	// (b) 3 unrelated missing/overflow reads + 1 fail on way 1 must NOT evict way 1.
+	{
+		L2 := NewState()
+		defer L2.Close()
+		fnInd, err := L2.LoadString(`
+			local A, B = {}, {}
+			A.__index, B.__index = A, B
+			function A:run() return 11 end
+			function B:run() return 22 end
+			local oa = setmetatable({ a = 1 }, A)
+			local ob = setmetatable({ b = 2 }, B)
+			local oMiss = { z = 9 }
+			local function getRun(x) return x.run end
+			for i = 1, 10 do
+				assert(getRun(oa)(oa) == 11)
+				assert(getRun(ob)(ob) == 22)
+			end
+			return getRun, oa, ob, oMiss, A, B
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		L2.Push(fnInd)
+		if err := L2.PCall(0, 6, nil); err != nil {
+			t.Fatal(err)
+		}
+		mtB := L2.Get(-1).(*LTable)
+		mtA := L2.Get(-2).(*LTable)
+		oMiss := L2.Get(-3).(*LTable)
+		ob := L2.Get(-4).(*LTable)
+		oa := L2.Get(-5).(*LTable)
+		getRun := L2.Get(-6).(*LFunction)
+		L2.Pop(6)
+
+		pairA := (oa.record.shapeID << 32) | mtA.record.shapeID
+		pairB := (ob.record.shapeID << 32) | mtB.record.shapeID
+		findIndIC := func() *fieldIC {
+			for i := range L2.ic.entries {
+				if L2.ic.entries[i].protoID == getRun.Proto.icID {
+					return &L2.ic.entries[i]
+				}
+			}
+			return nil
+		}
+		icInd := findIndIC()
+		if icInd == nil || (icInd.data&icModeMask) != icModeProto || icInd.a != pairA || icInd.b != pairB {
+			t.Fatalf("setup error: expected 2-way Proto IC with way0=A way1=B, got %+v", icInd)
+		}
+		// (a) Delete both A.run and B.run temporarily, trigger 3 misses on way 0 + 1 miss on way 1.
+		savedA := mtA.RawGetString("run")
+		savedB := mtB.RawGetString("run")
+		mtA.RawSetString("run", LNil)
+		mtB.RawSetString("run", LNil)
+		for i := 0; i < 3; i++ {
+			L2.Push(getRun)
+			L2.Push(oa)
+			if err := L2.PCall(1, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			L2.Pop(1)
+		}
+		L2.Push(getRun)
+		L2.Push(ob)
+		if err := L2.PCall(1, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		L2.Pop(1)
+		icInd = findIndIC()
+		if icInd == nil || (icInd.data&icModeMask) != icModeProto || icInd.a != pairA || icInd.b != pairB {
+			t.Fatalf("3 way0 fails + 1 way1 fail prematurely evicted a way: %+v", icInd)
+		}
+		// (b) 3 unrelated missing reads + 1 more miss on way 1 (only 2nd fail on way 1!) must NOT evict way 1.
+		for i := 0; i < 3; i++ {
+			L2.Push(getRun)
+			L2.Push(oMiss)
+			if err := L2.PCall(1, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			L2.Pop(1)
+		}
+		L2.Push(getRun)
+		L2.Push(ob)
+		if err := L2.PCall(1, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		L2.Pop(1)
+		icInd = findIndIC()
+		if icInd == nil || (icInd.data&icModeMask) != icModeProto || icInd.a != pairA || icInd.b != pairB {
+			t.Fatalf("3 unrelated missing reads + 2nd way1 fail prematurely evicted a way: %+v", icInd)
+		}
+		mtA.RawSetString("run", savedA)
+		mtB.RawSetString("run", savedB)
+	}
+}
+
+func TestProtoICMutationsInheritanceAndGoAPI(t *testing.T) {
+	L := NewState()
+	defer L.Close()
+
+	// 1. Same receiver & metatable layout with different metatable instances/methods,
+	// __index mutations (table -> other table -> function -> nil), setfenv SETGLOBAL
+	// __index overwrite, __newindex redirect, reentrant __index, inheritance chain,
+	// and Dictionary metatable (>32 methods & mixed key).
+	if err := L.DoString(`
+		-- Same layout, different metatables
+		local M1 = {}
+		M1.__index = M1
+		function M1:who() return "M1" end
+		local M2 = {}
+		M2.__index = M2
+		function M2:who() return "M2" end
+		local o1 = setmetatable({ x = 1 }, M1)
+		local o2 = setmetatable({ x = 2 }, M2)
+		local function who(o) return o:who() end
+		for i = 1, 10 do
+			assert(who(o1) == "M1")
+			assert(who(o2) == "M2")
+		end
+
+		-- Mutate __index: self -> other table -> function -> nil
+		local Other = { who = function() return "Other" end }
+		M1.__index = Other
+		assert(who(o1) == "Other")
+		M1.__index = function(t, k) return function() return "Func:" .. k end end
+		assert(who(o1) == "Func:who")
+		M1.__index = nil
+		assert(o1.who == nil)
+		M1.__index = M1
+		assert(who(o1) == "M1")
+
+		-- setfenv + SETGLOBAL overwriting __index
+		local function flipIndex(v)
+			__index = v
+		end
+		setfenv(flipIndex, M1)
+		flipIndex(Other)
+		assert(who(o1) == "Other")
+		flipIndex(M1)
+		assert(who(o1) == "M1")
+
+		-- __newindex table redirect mutating prototype
+		local proxy = setmetatable({}, { __newindex = M1 })
+		proxy.who = function() return "Redirected" end
+		assert(who(o1) == "Redirected")
+
+		-- Reentrant __index callback mutating receiver shape, metatable, and method
+		local MR = {}
+		local target = setmetatable({ x = 1 }, MR)
+		MR.__index = function(t, k)
+			t.added = 99
+			MR.__index = MR
+			MR.k = function() return "after" end
+			setmetatable(t, MR)
+			return function() return "first" end
+		end
+		local function callK(t) return t:k() end
+		assert(callK(target) == "first")
+		assert(target.added == 99)
+		for i = 1, 10 do
+			assert(callK(target) == "after")
+		end
+
+		-- Multi-level inheritance chain: GrandParent -> Parent -> Child
+		local GP = {}
+		GP.__index = GP
+		function GP:m() return "GP" end
+		function GP:gpOnly() return "gpOnly" end
+		local P = setmetatable({}, GP)
+		P.__index = P
+		function P:m() return "P" end
+		local C = setmetatable({}, P)
+		C.__index = C
+		function C:m() return "C" end
+		local inst = setmetatable({ x = 1 }, C)
+		local function callM(t) return t:m() end
+		local function callGP(t) return t:gpOnly() end
+		for i = 1, 10 do
+			assert(callM(inst) == "C")
+			assert(callGP(inst) == "gpOnly")
+		end
+		C.m = nil
+		for i = 1, 5 do assert(callM(inst) == "P") end
+		P.m = nil
+		for i = 1, 5 do assert(callM(inst) == "GP") end
+		C.m = function() return "C2" end
+		for i = 1, 5 do assert(callM(inst) == "C2") end
+
+		-- Dictionary metatable (>32 fields and mixed key) with self __index
+		local BigMT = { [false] = true }
+		BigMT.__index = BigMT
+		for i = 1, 40 do
+			BigMT["f" .. i] = function() return i end
+		end
+		local bigObj = setmetatable({ x = 1 }, BigMT)
+		local function callBig(o) return o:f37() end
+		for i = 1, 10 do
+			assert(callBig(bigObj) == 37)
+		end
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Direct Go mutation of LTable.Metatable (swap, LNil, non-table, typed-nil *LTable).
+	fn, err := L.LoadString(`
+		local M1 = {}
+		M1.__index = M1
+		function M1:tag() return "M1" end
+		local M2 = {}
+		M2.__index = M2
+		function M2:tag() return "M2" end
+		local o = setmetatable({ x = 1 }, M1)
+		local function getTag(t) return t.tag end
+		for i = 1, 10 do assert(getTag(o)(o) == "M1") end
+		return getTag, o, M2
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	L.Push(fn)
+	if err := L.PCall(0, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	mt2 := L.Get(-1).(*LTable)
+	o := L.Get(-2).(*LTable)
+	getTag := L.Get(-3).(*LFunction)
+	L.Pop(3)
+
+	o.Metatable = mt2
+	L.Push(getTag)
+	L.Push(o)
+	if err := L.PCall(1, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	resFn := L.Get(-1)
+	L.Pop(1)
+	L.Push(resFn)
+	L.Push(o)
+	if err := L.PCall(1, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if L.Get(-1) != LString("M2") {
+		t.Fatalf("expected M2 after direct Go Metatable swap, got %v", L.Get(-1))
+	}
+	L.Pop(1)
+
+	for _, badMT := range []LValue{LNil, LNumber(7), (*LTable)(nil)} {
+		o.Metatable = badMT
+		L.Push(getTag)
+		L.Push(o)
+		if err := L.PCall(1, 1, nil); err != nil {
+			t.Fatalf("unexpected error for Metatable=%#v: %v", badMT, err)
+		}
+		if L.Get(-1) != LNil {
+			t.Fatalf("expected nil for Metatable=%#v, got %v", badMT, L.Get(-1))
+		}
+		L.Pop(1)
+	}
+}
+
+func TestProtoICMaxTableGetLoopAllPaths(t *testing.T) {
+	orig := MaxTableGetLoop
+	defer func() { MaxTableGetLoop = orig }()
+
+	// Build a script covering:
+	// 1. OP_SELF (Proto IC warm + cold)
+	// 2. OP_GETTABLEKS (Proto IC, own-nil, Dict receiver)
+	// 3. opGetGlobalShapeV (setfenv Shape env, cold + warm!)
+	// 4. High-RK (>256 constants) OP_GETTABLEKS & OP_SELF
+	// 5. Function __index (must succeed at MaxTableGetLoop == 1)
+	// 6. Empty metatable without __index (must return nil at MaxTableGetLoop == 1)
+	var sb strings.Builder
+	sb.WriteString(`
+		local M = {}
+		M.__index = M
+		M.v = 42
+		function M:m() return 99 end
+
+		local oShape = setmetatable({ x = 1 }, M)
+		local oOwnNil = setmetatable({ x = 1, v = nil }, M)
+		local oDict = setmetatable({ [false] = true }, M)
+		local oFunc = setmetatable({ x = 1 }, { __index = function(t, k) return 77 end })
+		local oNoIdx = setmetatable({ x = 1 }, {})
+
+		function fSelf() return oShape:m() end
+		function fGetKS() return oShape.v end
+		function fOwnNil() return oOwnNil.v end
+		function fDict() return oDict.v end
+		function fFuncIdx() return oFunc.anything end
+		function fNoIdx() return oNoIdx.anything end
+
+		local envShape = setmetatable({ x = 1 }, M)
+		function fEnvGlobal() return v end
+		setfenv(fEnvGlobal, envShape)
+
+		function fHighRKGet()
+			local _p
+	`)
+	for i := 0; i < 270; i++ {
+		fmt.Fprintf(&sb, "_p = 'pad_%d'\n", i)
+	}
+	sb.WriteString(`
+			return oShape.v
+		end
+
+		function fHighRKSelf()
+			local _p
+	`)
+	for i := 0; i < 270; i++ {
+		fmt.Fprintf(&sb, "_p = 'spad_%d'\n", i)
+	}
+	sb.WriteString(`
+			return oShape:m()
+		end
+	`)
+
+	L := NewState()
+	defer L.Close()
+	if err := L.DoString(sb.String()); err != nil {
+		t.Fatal(err)
+	}
+
+	callNum := func(name string) (LValue, error) {
+		L.Push(L.GetGlobal(name))
+		if err := L.PCall(0, 1, nil); err != nil {
+			return LNil, err
+		}
+		v := L.Get(-1)
+		L.Pop(1)
+		return v, nil
+	}
+
+	tableIndexFns := []string{"fSelf", "fGetKS", "fOwnNil", "fDict", "fEnvGlobal", "fHighRKGet", "fHighRKSelf"}
+
+	// Phase A: Cold calls with MaxTableGetLoop == 1 must ALL fail consistently on every call (1st, 2nd, 3rd).
+	MaxTableGetLoop = 1
+	for _, name := range tableIndexFns {
+		for rep := 1; rep <= 3; rep++ {
+			if v, err := callNum(name); err == nil {
+				t.Fatalf("MaxTableGetLoop=1 cold %s rep %d succeeded with %v, want recursion error", name, rep, v)
+			}
+		}
+	}
+	// Function __index and missing __index still succeed at MaxTableGetLoop == 1.
+	if v, err := callNum("fFuncIdx"); err != nil || v != LNumber(77) {
+		t.Fatalf("MaxTableGetLoop=1 fFuncIdx = (%v, %v), want (77, nil)", v, err)
+	}
+	if v, err := callNum("fNoIdx"); err != nil || v != LNil {
+		t.Fatalf("MaxTableGetLoop=1 fNoIdx = (%v, %v), want (nil, nil)", v, err)
+	}
+
+	// Phase B: Warm up all ICs at MaxTableGetLoop == 100.
+	MaxTableGetLoop = 100
+	for _, name := range tableIndexFns {
+		for rep := 1; rep <= 6; rep++ {
+			if _, err := callNum(name); err != nil {
+				t.Fatalf("MaxTableGetLoop=100 warm %s rep %d err: %v", name, rep, err)
+			}
+		}
+	}
+
+	// Phase C: Runtime toggle 100 -> 1 with warm ICs must STILL error on every call.
+	MaxTableGetLoop = 1
+	for _, name := range tableIndexFns {
+		for rep := 1; rep <= 3; rep++ {
+			if v, err := callNum(name); err == nil {
+				t.Fatalf("MaxTableGetLoop=1 warm %s rep %d bypassed limit and returned %v", name, rep, v)
+			}
+		}
+	}
+
+	// Phase D: Restore 1 -> 100 and verify everything succeeds again (and after IC clear).
+	MaxTableGetLoop = 100
+	for _, name := range tableIndexFns {
+		if _, err := callNum(name); err != nil {
+			t.Fatalf("MaxTableGetLoop=100 restored %s err: %v", name, err)
+		}
+	}
+	*L.ic = fieldICTable{}
+	for _, name := range tableIndexFns {
+		if _, err := callNum(name); err != nil {
+			t.Fatalf("MaxTableGetLoop=100 post-clear %s err: %v", name, err)
+		}
+	}
+}
+
+func TestProtoICColdCoroutineIDOverflowHighRKAndCollision(t *testing.T) {
+	// 1. Cold coroutine with no immediate-IC-allocating ops shares emptyFieldIC for first 3 Proto calls.
+	{
+		L := NewState()
+		defer L.Close()
+		if err := L.DoString(`
+			local M = {}
+			M.__index = M
+			function M:ping() return 42 end
+			O = setmetatable({ x = 1 }, M)
+		`); err != nil {
+			t.Fatal(err)
+		}
+		oVal := L.GetGlobal("O")
+		fn, err := L.LoadString(`local o = ...; return o:ping()`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co, _ := L.NewThread()
+		for i := 1; i <= 3; i++ {
+			co.Push(co.NewFunctionFromProto(fn.Proto))
+			co.Push(oVal)
+			if err := co.PCall(1, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			if co.Get(-1) != LNumber(42) {
+				t.Fatalf("call %d = %v, want 42", i, co.Get(-1))
+			}
+			co.Pop(1)
+			if co.ic != &emptyFieldIC {
+				t.Fatalf("cold coroutine allocated private IC on call %d (want shared emptyFieldIC for first 3 calls)", i)
+			}
+		}
+		// 4th call warms and allocates private IC.
+		co.Push(co.NewFunctionFromProto(fn.Proto))
+		co.Push(oVal)
+		if err := co.PCall(1, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		co.Pop(1)
+		if co.ic == &emptyFieldIC {
+			t.Fatalf("expected 4th call to allocate private IC")
+		}
+	}
+
+	// 2. 32-bit ShapeID overflow guard, strong low-32-bit collision anti-false-positive
+	// tests (own field override + permuted metatable slot order on both OP_SELF and
+	// OP_GETTABLEKS), and exact 3rd-miss-Proto / 4th-miss-MustBeNil downgrade check.
+	{
+		L := NewState()
+		defer L.Close()
+		fn, err := L.LoadString(`
+			local M = {}
+			M.__index = M
+			function M:run() return 100 end
+			local o = setmetatable({ x = 1 }, M)
+			local function callSelf(t) return t:run() end
+			local function callGet(t) return t.run(t) end
+			for i = 1, 10 do
+				assert(callSelf(o) == 100)
+				assert(callGet(o) == 100)
+			end
+			return callSelf, callGet, o, M
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		L.Push(fn)
+		if err := L.PCall(0, 4, nil); err != nil {
+			t.Fatal(err)
+		}
+		mt := L.Get(-1).(*LTable)
+		o := L.Get(-2).(*LTable)
+		callGet := L.Get(-3).(*LFunction)
+		callSelf := L.Get(-4).(*LFunction)
+		L.Pop(4)
+
+		origRecvID := o.record.shapeID
+		origMtID := mt.record.shapeID
+
+		// Build a permuted metatable shape ("run" at slot 0, "__index" at slot 1 -- reversed
+		// from M where "__index" is slot 0 and "run" is slot 1) with colliding low-32-bit shapeID.
+		fnPerm, err := L.LoadString(`
+			local MP = { run = function() return 888 end, __index = nil }
+			MP.__index = MP
+			local own = { x = 1, run = function() return 555 end }
+			return MP, own
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		L.Push(fnPerm)
+		if err := L.PCall(0, 2, nil); err != nil {
+			t.Fatal(err)
+		}
+		ownTemplate := L.Get(-1).(*LTable)
+		mpTemplate := L.Get(-2).(*LTable)
+		L.Pop(2)
+
+		mtHighPerm := L.NewTable()
+		mtHighPerm.record = &shapeStorage{
+			shape:   mpTemplate.record.shape,
+			shapeID: origMtID | (uint64(1) << 32),
+			slots:   append([]tvalue(nil), mpTemplate.record.slots...),
+		}
+		idxP, _ := mtHighPerm.record.shape.lookup("__index", mmHashIndex)
+		mtHighPerm.record.slots[idxP] = valTable(mtHighPerm)
+		mtHighPerm.hashCount = mpTemplate.hashCount
+		mtHighPerm.nomm = mpTemplate.nomm
+
+		// Strong receiver collision: low 32 bits == origRecvID, bit 32 set, HAS OWN `run` = 555!
+		// If high 32 bits were truncated, Proto IC would falsely return 100 instead of own 555.
+		oHighOwn := L.NewTable()
+		oHighOwn.record = &shapeStorage{
+			shape:   ownTemplate.record.shape,
+			shapeID: origRecvID | (uint64(1) << 32),
+			slots:   append([]tvalue(nil), ownTemplate.record.slots...),
+		}
+		oHighOwn.hashCount = ownTemplate.hashCount
+		oHighOwn.Metatable = mt
+
+		// mtSID > 0xffffffff with permuted slot order (and colliding low 32 bits == origMtID).
+		oMtPerm := L.NewTable()
+		oMtPerm.record = &shapeStorage{
+			shape:   o.record.shape,
+			shapeID: origRecvID,
+			slots:   append([]tvalue(nil), o.record.slots...),
+		}
+		oMtPerm.hashCount = o.hashCount
+		oMtPerm.Metatable = mtHighPerm
+
+		// Both recvSID and mtSID > 0xffffffff with colliding low 32 bits.
+		oBothHigh := L.NewTable()
+		oBothHigh.record = &shapeStorage{
+			shape:   o.record.shape,
+			shapeID: origRecvID | (uint64(1) << 32),
+			slots:   append([]tvalue(nil), o.record.slots...),
+		}
+		oBothHigh.hashCount = o.hashCount
+		oBothHigh.Metatable = mtHighPerm
+
+		for _, entry := range []struct {
+			label string
+			fn    *LFunction
+		}{
+			{"OP_SELF", callSelf},
+			{"OP_GETTABLEKS", callGet},
+		} {
+			for _, tc := range []struct {
+				name string
+				obj  *LTable
+				want LNumber
+			}{
+				{"recvOwnOverflowCollision", oHighOwn, 555},
+				{"mtPermutedOverflowCollision", oMtPerm, 888},
+				{"bothOverflowCollision", oBothHigh, 888},
+			} {
+				L.Push(entry.fn)
+				L.Push(tc.obj)
+				if err := L.PCall(1, 1, nil); err != nil {
+					t.Fatalf("%s/%s err: %v", entry.label, tc.name, err)
+				}
+				if got := L.Get(-1); got != tc.want {
+					t.Fatalf("%s/%s got %v, want %v (32-bit truncation collision!)", entry.label, tc.name, got, tc.want)
+				}
+				L.Pop(1)
+			}
+		}
+
+		// Exact 3rd-miss-Proto / 4th-miss-MustBeNil check on a fresh warmed Proto IC.
+		L3 := NewState()
+		defer L3.Close()
+		fn3, err := L3.LoadString(`
+			local M = {}
+			M.__index = M
+			function M:run() return 100 end
+			local o = setmetatable({ x = 1 }, M)
+			local function f(t) return t:run() end
+			for i = 1, 10 do assert(f(o) == 100) end
+			return f, o, M
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		L3.Push(fn3)
+		if err := L3.PCall(0, 3, nil); err != nil {
+			t.Fatal(err)
+		}
+		mt3 := L3.Get(-1).(*LTable)
+		o3 := L3.Get(-2).(*LTable)
+		f3 := L3.Get(-3).(*LFunction)
+		L3.Pop(3)
+		o3High := L3.NewTable()
+		o3High.record = &shapeStorage{
+			shape:   o3.record.shape,
+			shapeID: o3.record.shapeID | (uint64(1) << 32),
+			slots:   append([]tvalue(nil), o3.record.slots...),
+		}
+		o3High.hashCount = o3.hashCount
+		o3High.Metatable = mt3
+		findMode := func(protoID uint64) uint32 {
+			for i := range L3.ic.entries {
+				if L3.ic.entries[i].protoID == protoID {
+					return L3.ic.entries[i].data & icModeMask
+				}
+			}
+			return 0xffffffff
+		}
+		for miss := 1; miss <= 4; miss++ {
+			L3.Push(f3)
+			L3.Push(o3High)
+			if err := L3.PCall(1, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			if L3.Get(-1) != LNumber(100) {
+				t.Fatalf("overflow miss %d got %v, want 100", miss, L3.Get(-1))
+			}
+			L3.Pop(1)
+			mode := findMode(f3.Proto.icID)
+			if miss <= 3 && mode != icModeProto {
+				t.Fatalf("after overflow miss %d: mode=%x, want icModeProto (%x)", miss, mode, icModeProto)
+			}
+			if miss == 4 && mode != icModeShape {
+				t.Fatalf("after overflow miss 4: mode=%x, want downgraded icModeShape (%x)", mode, icModeShape)
+			}
+		}
+	}
+
+	// 3. High RK (>256 constants) OP_SELF with C == A+1, constant-RK Proto IC across GC,
+	// and true cross-key/cross-slot IC bucket collision (verified icIdxF == icIdxG).
+	{
+		L := NewState()
+		defer L.Close()
+		var sb strings.Builder
+		sb.WriteString(`
+			local M = {}
+			M.__index = M
+			function M:hiMethod(v) return self.x + v end
+			local o = setmetatable({ x = 10 }, M)
+			local function highSelf()
+				local _p
+		`)
+		for i := 0; i < 270; i++ {
+			fmt.Fprintf(&sb, "_p = 'hc_%d'\n", i)
+		}
+		sb.WriteString(`
+				return o:hiMethod(5)
+			end
+			for i = 1, 10 do
+				assert(highSelf() == 15)
+			end
+			return highSelf
+		`)
+		fnHigh, err := L.LoadString(sb.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		L.Push(fnHigh)
+		if err := L.PCall(0, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		highSelfFn := L.Get(-1).(*LFunction)
+		L.Pop(1)
+		foundHighCA1 := false
+		for _, inst := range highSelfFn.Proto.Code {
+			if opGetOpCode(inst) == OP_SELF {
+				a := opGetArgA(inst)
+				c := opGetArgC(inst)
+				if !opIsK(c) && c == a+1 {
+					foundHighCA1 = true
+				}
+			}
+		}
+		if !foundHighCA1 {
+			t.Fatalf("expected high-RK OP_SELF with C == A+1 in highSelf")
+		}
+
+		// Constant-RK Proto IC across GC + method replacement + finalizer check.
+		var freed atomic.Int32
+		L.SetGlobal("mkGCVal", L.NewFunction(func(L *LState) int {
+			p := new([64]byte)
+			runtime.SetFinalizer(p, func(*[64]byte) { freed.Add(1) })
+			ud := L.NewUserData()
+			ud.Value = p
+			L.Push(ud)
+			return 1
+		}))
+		fnGC, err := L.LoadString(`
+			local M = {}
+			M.__index = M
+			local sentinel = mkGCVal()
+			function M:act() return sentinel and 11 end
+			local o = setmetatable({ x = 1 }, M)
+			local function callAct(t) return t:act() end
+			for i = 1, 10 do assert(callAct(o) == 11) end
+			return callAct, o, M
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		L.Push(fnGC)
+		if err := L.PCall(0, 3, nil); err != nil {
+			t.Fatal(err)
+		}
+		mtGC := L.Get(-1).(*LTable)
+		oGC := L.Get(-2).(*LTable)
+		callActGC := L.Get(-3).(*LFunction)
+		L.Pop(3)
+		foundProtoGC := false
+		for i := range L.ic.entries {
+			if L.ic.entries[i].protoID == callActGC.Proto.icID && (L.ic.entries[i].data&icModeMask) == icModeProto {
+				foundProtoGC = true
+				break
+			}
+		}
+		if !foundProtoGC {
+			t.Fatalf("expected constant-RK callAct to install icModeProto before GC")
+		}
+		// Replace M.act so old closure capturing sentinel becomes unreachable; Proto IC must not pin it.
+		mtGC.RawSetString("act", L.NewFunction(func(L *LState) int { L.Push(LNumber(22)); return 1 }))
+		for i := 0; i < 20 && freed.Load() == 0; i++ {
+			runtime.GC()
+			runtime.Gosched()
+			time.Sleep(2 * time.Millisecond)
+		}
+		if freed.Load() == 0 {
+			t.Fatalf("Proto IC unexpectedly pinned replaced method closure across GC")
+		}
+		L.Push(callActGC)
+		L.Push(oGC)
+		if err := L.PCall(1, 1, nil); err != nil {
+			t.Fatal(err)
+		}
+		if L.Get(-1) != LNumber(22) {
+			t.Fatalf("post-GC replaced method returned %v, want 22", L.Get(-1))
+		}
+		L.Pop(1)
+
+		// True cross-key / cross-slot IC bucket collision: explicitly locate two distinct
+		// protos calling different methods (at different slots) that hash to the EXACT SAME icIdx!
+		if err := L.DoString(`
+			MColl = {}
+			MColl.__index = MColl
+			function MColl:f() return 1 end
+			function MColl:g() return 2 end
+			OColl = setmetatable({ x = 1 }, MColl)
+		`); err != nil {
+			t.Fatal(err)
+		}
+		mColl := L.GetGlobal("MColl").(*LTable)
+		oColl := L.GetGlobal("OColl")
+		slotF, okF := mColl.record.shape.lookup("f", hashString("f"))
+		slotG, okG := mColl.record.shape.lookup("g", hashString("g"))
+		if !okF || !okG || slotF == slotG {
+			t.Fatalf("expected distinct method slots for f (%d) and g (%d)", slotF, slotG)
+		}
+		findSelfICIdx := func(p *FunctionProto) (uint64, bool) {
+			for pc, inst := range p.Code {
+				if opGetOpCode(inst) == OP_SELF {
+					// In mainLoop, pc has already been incremented by 1 before switch.
+					return ((p.icID << 4) ^ p.icID ^ uint64(pc+1)) & fieldICMask, true
+				}
+			}
+			return 0, false
+		}
+		byBucketF := make(map[uint64]*LFunction)
+		var collFnF, collFnG *LFunction
+		var collBucket uint64
+		for i := 0; i < 600 && collFnF == nil; i++ {
+			ff, err := L.LoadString(`local o = ...; return o:f()`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if idx, ok := findSelfICIdx(ff.Proto); ok {
+				byBucketF[idx] = ff
+			}
+			// Add one extra statement so OP_SELF PC parity differs from ff, guaranteeing
+			// exact icIdx collision between distinct protos calling different methods.
+			fg, err := L.LoadString(`local o = ...; local _ = 1; return o:g()`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if idx, ok := findSelfICIdx(fg.Proto); ok {
+				if prev, hit := byBucketF[idx]; hit && prev.Proto.icID != fg.Proto.icID {
+					collFnF = prev
+					collFnG = fg
+					collBucket = idx
+				}
+			}
+		}
+		if collFnF == nil || collFnG == nil {
+			t.Fatalf("failed to find colliding f/g protos sharing an IC bucket")
+		}
+		_ = collBucket
+		for round := 0; round < 50; round++ {
+			L.Push(collFnF)
+			L.Push(oColl)
+			if err := L.PCall(1, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			if L.Get(-1) != LNumber(1) {
+				t.Fatalf("round %d fnF got %v, want 1", round, L.Get(-1))
+			}
+			L.Pop(1)
+			L.Push(collFnG)
+			L.Push(oColl)
+			if err := L.PCall(1, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			if L.Get(-1) != LNumber(2) {
+				t.Fatalf("round %d fnG got %v, want 2", round, L.Get(-1))
+			}
+			L.Pop(1)
+		}
+	}
+}
+
+func TestProtoICConcurrentReadOnlyRace(t *testing.T) {
+	// Share read-only OOP instances and metatables (both self-index and no-__index)
+	// across 12 goroutines under -race to verify pure read-only lookupSelfIndexProtoSlot
+	// and icModeProto execution.
+	L0 := NewState()
+	defer L0.Close()
+
+	if err := L0.DoString(`
+		M1 = {}
+		M1.__index = M1
+		function M1:eval(k) return self.x * k + self.y end
+
+		M2 = {}
+		M2.__index = M2
+		function M2:eval(k) return self.a + self.b * k end
+
+		MNoIdx = { dummy = 1 }
+
+		O1 = setmetatable({ x = 3, y = 4 }, M1)
+		O2 = setmetatable({ a = 5, b = 6 }, M2)
+		ONoIdx = setmetatable({ x = 1 }, MNoIdx)
+	`); err != nil {
+		t.Fatal(err)
+	}
+	o1 := L0.GetGlobal("O1")
+	o2 := L0.GetGlobal("O2")
+	oNoIdx := L0.GetGlobal("ONoIdx")
+
+	proto, err := L0.LoadString(`
+		local s = 0
+		for i = 1, 500 do
+			s = s + O1:eval(2) + O2:eval(3)
+			if ONoIdx.missing then s = s + 1 end
+		end
+		return s
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			L := NewState()
+			defer L.Close()
+			L.SetGlobal("O1", o1)
+			L.SetGlobal("O2", o2)
+			L.SetGlobal("ONoIdx", oNoIdx)
+			for r := 0; r < 5; r++ {
+				L.Push(L.NewFunctionFromProto(proto.Proto))
+				if err := L.PCall(0, 1, nil); err != nil {
+					errs <- err
+					return
+				}
+				if got := L.Get(-1); got != LNumber(16500) {
+					errs <- fmt.Errorf("got %v, want 16500", got)
+					return
+				}
+				L.Pop(1)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+func TestProtoICRandomizedDifferential(t *testing.T) {
+	// 3,000 randomized OOP cases comparing Shape receivers/metatables against
+	// forced-Dictionary receivers/metatables across randomized metatable key/slot
+	// insertion order, same-layout different-__index instances, mixed access ratios
+	// (1:1, 1:4, 4:1, phase shift), Dict/Proto mixes, hot replacement, deletion,
+	// restoration, own override, own-nil, inheritance, and gob roundtrips.
+	var seed uint64 = 0x504841534533 // "PHASE3"
+	nextRand := func() uint64 {
+		seed ^= seed << 13
+		seed ^= seed >> 7
+		seed ^= seed << 17
+		return seed
+	}
+
+	runScript := func(src string, useGob bool) (string, error) {
+		L := NewState()
+		defer L.Close()
+		fn, err := L.LoadString(src)
+		if err != nil {
+			return "", err
+		}
+		if useGob {
+			var buf bytes.Buffer
+			if err := gob.NewEncoder(&buf).Encode(fn.Proto); err != nil {
+				return "", err
+			}
+			var decoded FunctionProto
+			if err := gob.NewDecoder(&buf).Decode(&decoded); err != nil {
+				return "", err
+			}
+			fn = L.NewFunctionFromProto(&decoded)
+		}
+		L.Push(fn)
+		if err := L.PCall(0, 1, nil); err != nil {
+			return "", err
+		}
+		return L.Get(-1).String(), nil
+	}
+
+	mtFields := []string{"__index", "m", "p1", "p2", "p3"}
+	recvFields := []string{"x", "a", "b", "c"}
+
+	for tc := 0; tc < 3000; tc++ {
+		useParent := (nextRand() & 1) == 1
+		useOwnNil := (nextRand() & 3) == 0
+		useSameLayoutNonSelf := (nextRand() & 3) == 0
+		useDictMix := (nextRand() & 3) == 0
+		ratioMode := int(nextRand() % 4) // 0=1:1, 1=1:4, 2=4:1, 3=phase-shift
+		opOrder := int(nextRand() % 6)
+		useGob := (tc % 50) == 0
+		nExtra := int(nextRand() % 4)
+
+		mtOrder := make([]string, len(mtFields))
+		copy(mtOrder, mtFields)
+		for i := len(mtOrder) - 1; i > 0; i-- {
+			j := int(nextRand() % uint64(i+1))
+			mtOrder[i], mtOrder[j] = mtOrder[j], mtOrder[i]
+		}
+		rOrder := make([]string, len(recvFields))
+		copy(rOrder, recvFields)
+		for i := len(rOrder) - 1; i > 0; i-- {
+			j := int(nextRand() % uint64(i+1))
+			rOrder[i], rOrder[j] = rOrder[j], rOrder[i]
+		}
+
+		gen := func(forceDict bool) string {
+			var sb strings.Builder
+			newTbl := "{}"
+			if forceDict {
+				newTbl = "{ [false] = true }"
+			}
+			fmt.Fprintf(&sb, "local P = %s\nP.__index = P\nfunction P:m(a) return (self.x or 0) + a + 100 end\n", newTbl)
+			// Build M1 with randomized key insertion order so __index and m occupy varying slots 0..4.
+			fmt.Fprintf(&sb, "local M1 = %s\n", newTbl)
+			for _, k := range mtOrder {
+				switch k {
+				case "__index":
+					sb.WriteString("M1.__index = M1\n")
+				case "m":
+					sb.WriteString("function M1:m(a) return (self.x or 0) + a + 10 end\n")
+				default:
+					fmt.Fprintf(&sb, "M1.%s = 1\n", k)
+				}
+			}
+			if useParent {
+				sb.WriteString("setmetatable(M1, P)\n")
+			}
+			// Build M1Alt with IDENTICAL layout to M1, but non-self __index!
+			fmt.Fprintf(&sb, "local M1Alt = %s\n", newTbl)
+			for _, k := range mtOrder {
+				switch k {
+				case "__index":
+					sb.WriteString("M1Alt.__index = { m = function(self, a) return (self.x or 0) + a + 55 end }\n")
+				case "m":
+					sb.WriteString("M1Alt.m = function(self, a) return -999 end\n")
+				default:
+					fmt.Fprintf(&sb, "M1Alt.%s = 2\n", k)
+				}
+			}
+			fmt.Fprintf(&sb, "local M2 = %s\nM2.__index = M2\nfunction M2:m(a) return (self.y or 0) + a + 20 end\n", newTbl)
+
+			sb.WriteString("local o1 = { ")
+			if forceDict {
+				sb.WriteString("[false] = true, ")
+			}
+			for i := 0; i < 1+nExtra && i < len(rOrder); i++ {
+				if i > 0 {
+					sb.WriteString(", ")
+				}
+				fmt.Fprintf(&sb, "%s = %d", rOrder[i], i+3)
+			}
+			if useOwnNil {
+				sb.WriteString(", m = nil")
+			}
+			sb.WriteString(" }\n")
+			if forceDict {
+				sb.WriteString("local o2 = { [false] = true, y = 7 }\nlocal oAlt = { [false] = true, ")
+			} else {
+				sb.WriteString("local o2 = { y = 7 }\nlocal oAlt = { ")
+			}
+			for i := 0; i < 1+nExtra && i < len(rOrder); i++ {
+				if i > 0 {
+					sb.WriteString(", ")
+				}
+				fmt.Fprintf(&sb, "%s = %d", rOrder[i], i+5)
+			}
+			sb.WriteString(" }\n")
+			sb.WriteString("local oDict = { [false] = 9, x = 4, m = function(self, a) return 200 + a end }\n")
+			sb.WriteString("setmetatable(o1, M1)\nsetmetatable(o2, M2)\nsetmetatable(oAlt, M1Alt)\n")
+
+			sb.WriteString("local out = {}\n")
+			sb.WriteString("local function callM(o, a) local fn = o.m; if fn then return o:m(a) else return -1 end end\n")
+			sb.WriteString("local second = o2\n")
+			if useSameLayoutNonSelf {
+				sb.WriteString("second = oAlt\n")
+			} else if useDictMix {
+				sb.WriteString("second = oDict\n")
+			}
+			switch ratioMode {
+			case 0: // 1:1
+				sb.WriteString("for i = 1, 6 do out[#out+1] = tostring(callM(o1, i)); out[#out+1] = tostring(callM(second, i)) end\n")
+			case 1: // 1:4
+				sb.WriteString("for i = 1, 3 do out[#out+1] = tostring(callM(o1, i)); for j = 1, 4 do out[#out+1] = tostring(callM(second, j)) end end\n")
+			case 2: // 4:1
+				sb.WriteString("for i = 1, 3 do for j = 1, 4 do out[#out+1] = tostring(callM(o1, j)) end; out[#out+1] = tostring(callM(second, i)) end\n")
+			case 3: // phase shift
+				sb.WriteString("for i = 1, 5 do out[#out+1] = tostring(callM(second, i)) end\nfor i = 1, 6 do out[#out+1] = tostring(callM(o1, i)) end\n")
+			}
+
+			// Execute mutations in randomized order.
+			mutDelete := "M1.m = nil\nfor i = 1, 5 do out[#out+1] = tostring(callM(o1, i)) end\nM1.m = function(self, a) return (self.x or 0) + a + 40 end\nout[#out+1] = tostring(callM(o1, 4))\n"
+			mutOverride := "o1.m = function(self, a) return 777 + a end\nout[#out+1] = tostring(callM(o1, 5))\no1.m = nil\nout[#out+1] = tostring(callM(o1, 6))\n"
+			mutSwapIdx := "M1.__index = function(t, k) return function(_, a) return 888 + a end end\nout[#out+1] = tostring(callM(o1, 7))\nM1.__index = M1\nout[#out+1] = tostring(callM(o1, 8))\n"
+			switch opOrder {
+			case 0:
+				sb.WriteString(mutDelete + mutOverride + mutSwapIdx)
+			case 1:
+				sb.WriteString(mutOverride + mutSwapIdx + mutDelete)
+			case 2:
+				sb.WriteString(mutSwapIdx + mutDelete + mutOverride)
+			case 3:
+				sb.WriteString(mutDelete + mutSwapIdx)
+			case 4:
+				sb.WriteString(mutOverride + mutDelete)
+			case 5:
+				sb.WriteString("M1.m = function(self, a) return (self.x or 0) + a + 30 end\nout[#out+1] = tostring(callM(o1, 2))\n" + mutSwapIdx)
+			}
+			sb.WriteString("return table.concat(out, ',')\n")
+			return sb.String()
+		}
+
+		shapeOut, err := runScript(gen(false), useGob)
+		if err != nil {
+			t.Fatalf("case %d shape err: %v\nsrc:\n%s", tc, err, gen(false))
+		}
+		dictOut, err := runScript(gen(true), false)
+		if err != nil {
+			t.Fatalf("case %d dict err: %v", tc, err)
+		}
+		if shapeOut != dictOut {
+			t.Fatalf("case %d mismatch:\nshape=%s\ndict =%s\nsrc:\n%s", tc, shapeOut, dictOut, gen(false))
 		}
 	}
 }

@@ -1329,7 +1329,7 @@ func compileFuncDefStmt(context *funcContext, stmt *ast.FuncDefStmt) { // {{{
 		compileExprWithMVPropagation(context, stmt.Name.Receiver, &reg, &treg)
 		kreg = loadRk(context, &reg, stmt.Func, LString(stmt.Name.Method))
 		compileExpr(context, reg, stmt.Func, ecfuncdef)
-		context.Code.AddABC(OP_SETTABLE, treg, kreg, reg, sline(stmt.Name.Receiver))
+		context.Code.AddABC(OP_SETTABLEKS, treg, kreg, reg, sline(stmt.Name.Receiver))
 	} else {
 		astmt := &ast.AssignStmt{Lhs: []ast.Expr{stmt.Name.Func}, Rhs: []ast.Expr{stmt.Func}}
 		astmt.SetLine(sline(stmt.Func))
@@ -1778,6 +1778,12 @@ func (fc *funcContext) addRecordInit(layoutIdx int, keys []string, slot uint8, k
 	return idx, true
 }
 
+const (
+	recConstNotConst uint8 = iota // contains at least one dynamic field -> try Batch / B2
+	recConstCompiled              // compiled as single OP_NEWRECORD (recModeConst)
+	recConstFallback              // all-const, but register/layout limit exceeded -> OP_NEWTABLE
+)
+
 func tryCompileRecordTableExpr(context *funcContext, reg int, ex *ast.TableExpr, ec *expcontext) bool {
 	n := len(ex.Fields)
 	if n == 0 || n > maxRecordFields {
@@ -1802,39 +1808,13 @@ func tryCompileRecordTableExpr(context *funcContext, reg int, ex *ast.TableExpr,
 		keys[i] = kv
 	}
 
-	// Path A: all-constant record literal -> single OP_NEWRECORD template copy.
-	var constVals [maxRecordFields]LValue
-	var constTags [maxRecordFields]int
-	allConst := true
-	for i, field := range ex.Fields {
-		lv, tag, ok := recordConstValue(field.Value)
-		if !ok {
-			allConst = false
-			break
-		}
-		constVals[i] = lv
-		constTags[i] = tag
-	}
-	if allConst {
-		tablereg := savereg(ec, reg)
-		if tablereg > opMaxArgsA {
-			return false
-		}
-		var constIdxsBuf [maxRecordFields]int
-		constIdxs := constIdxsBuf[:n]
-		for i := 0; i < n; i++ {
-			if constTags[i] < 0 {
-				constIdxs[i] = constTags[i]
-			} else {
-				constIdxs[i] = context.ConstIndex(constVals[i])
-			}
-		}
-		specIdx, ok := context.addRecordLayout(recModeConst, keys, constIdxs)
-		if !ok {
-			return false
-		}
-		context.Code.AddABx(OP_NEWRECORD, tablereg, specIdx, sline(ex))
+	// Path A: single-pass all-constant record check & compilation in a noinline leaf helper
+	// so keysBuf stays small on the main frame without double-evaluating recordConstValue.
+	switch tryCompileRecordTableConst(context, reg, ex, ec, keys) {
+	case recConstCompiled:
 		return true
+	case recConstFallback:
+		return false
 	}
 
 	// Path B: strictly non-reentrant, small dynamic record literal -> batch OP_NEWRECORD.
@@ -1874,6 +1854,45 @@ func tryCompileRecordTableExpr(context *funcContext, reg int, ex *ast.TableExpr,
 
 	// Path B2: pre-allocate Shape table (pre-filling safe constant prefix when
 	// present), then populate remaining fields in exact source order.
+	return compileRecordTableB2(context, reg, ex, ec, keys)
+}
+
+//go:noinline
+func tryCompileRecordTableConst(context *funcContext, reg int, ex *ast.TableExpr, ec *expcontext, keys []string) uint8 {
+	n := len(keys)
+	var constVals [maxRecordFields]LValue
+	var constTags [maxRecordFields]int8
+	for i, field := range ex.Fields {
+		lv, tag, ok := recordConstValue(field.Value)
+		if !ok {
+			return recConstNotConst
+		}
+		constVals[i] = lv
+		constTags[i] = int8(tag)
+	}
+	tablereg := savereg(ec, reg)
+	if tablereg > opMaxArgsA {
+		return recConstFallback
+	}
+	var constIdxsBuf [maxRecordFields]int
+	constIdxs := constIdxsBuf[:n]
+	for i := 0; i < n; i++ {
+		if constTags[i] < 0 {
+			constIdxs[i] = int(constTags[i])
+		} else {
+			constIdxs[i] = context.ConstIndex(constVals[i])
+		}
+	}
+	specIdx, ok := context.addRecordLayout(recModeConst, keys, constIdxs)
+	if !ok {
+		return recConstFallback
+	}
+	context.Code.AddABx(OP_NEWRECORD, tablereg, specIdx, sline(ex))
+	return recConstCompiled
+}
+
+//go:noinline
+func compileRecordTableB2(context *funcContext, reg int, ex *ast.TableExpr, ec *expcontext, keys []string) bool {
 	// Preserves debug.getlocal visibility on any call/metamethod, exact HEAD
 	// constant-pool insertion order, and the exact same register peak as OP_NEWTABLE.
 	tablereg := reg
@@ -1884,6 +1903,7 @@ func tryCompileRecordTableExpr(context *funcContext, reg int, ex *ast.TableExpr,
 		return false
 	}
 	context.reservedLayouts++
+	n := len(keys)
 	firstReentrantIdx := n
 	for i, field := range ex.Fields {
 		if _, ok := recordValuePureNonReentrant(context, field.Value, 0); !ok {
@@ -1894,8 +1914,10 @@ func tryCompileRecordTableExpr(context *funcContext, reg int, ex *ast.TableExpr,
 	// Pass 1: identify prefillable safe constants before firstReentrantIdx without
 	// touching context.Proto.Constants so constant-pool ordering stays identical to HEAD.
 	var prefillVals [maxRecordFields]LValue
-	var prefillTags [maxRecordFields]int
-	var prefilledBuf [maxRecordFields]bool
+	var prefillTags [maxRecordFields]int8
+	for i := 0; i < n; i++ {
+		prefillTags[i] = recConstDynamic
+	}
 	hasNonNilPrefill := false
 	for i := 0; i < firstReentrantIdx; i++ {
 		lv, tag, ok := recordConstValue(ex.Fields[i].Value)
@@ -1903,8 +1925,7 @@ func tryCompileRecordTableExpr(context *funcContext, reg int, ex *ast.TableExpr,
 			continue
 		}
 		prefillVals[i] = lv
-		prefillTags[i] = tag
-		prefilledBuf[i] = true
+		prefillTags[i] = int8(tag)
 		if tag != recConstNil {
 			hasNonNilPrefill = true
 		}
@@ -1916,9 +1937,9 @@ func tryCompileRecordTableExpr(context *funcContext, reg int, ex *ast.TableExpr,
 	reg++
 
 	type pendingRecordInit struct {
-		pc     int
+		pc     int32
+		keyIdx uint8
 		slot   uint8
-		keyIdx int
 	}
 	var partialConstsBuf [maxRecordFields]int
 	var pendingBuf [maxRecordFields]pendingRecordInit
@@ -1927,10 +1948,10 @@ func tryCompileRecordTableExpr(context *funcContext, reg int, ex *ast.TableExpr,
 	// Pass 2: walk fields in exact source order, registering keys and values in the
 	// same sequence as OP_NEWTABLE + OP_SETTABLEKS so RK boundaries never shift.
 	for i, field := range ex.Fields {
-		if hasNonNilPrefill && prefilledBuf[i] {
+		if hasNonNilPrefill && prefillTags[i] != recConstDynamic {
 			_ = context.ConstIndex(LString(keys[i]))
 			if prefillTags[i] < 0 {
-				partialConstsBuf[i] = prefillTags[i]
+				partialConstsBuf[i] = int(prefillTags[i])
 			} else {
 				partialConstsBuf[i] = context.ConstIndex(prefillVals[i])
 			}
@@ -1944,9 +1965,9 @@ func tryCompileRecordTableExpr(context *funcContext, reg int, ex *ast.TableExpr,
 			compileExprWithKMVPropagation(context, field.Value, &reg, &c)
 			code.AddABC(OP_INITRECORD, tablereg, 0, c, sline(ex))
 			pendingBuf[nPending] = pendingRecordInit{
-				pc:     code.LastPC(),
+				pc:     int32(code.LastPC()),
+				keyIdx: uint8(keyIdx),
 				slot:   uint8(i),
-				keyIdx: keyIdx,
 			}
 			nPending++
 			reg = regorg
@@ -1977,12 +1998,12 @@ func tryCompileRecordTableExpr(context *funcContext, reg int, ex *ast.TableExpr,
 	code.SetBx(newRecPc, specIdx)
 	for j := 0; j < nPending; j++ {
 		p := pendingBuf[j]
-		if initIdx, ok := context.addRecordInit(specIdx, keys, p.slot, p.keyIdx); ok {
-			code.SetB(p.pc, initIdx)
+		if initIdx, ok := context.addRecordInit(specIdx, keys, p.slot, int(p.keyIdx)); ok {
+			code.SetB(int(p.pc), initIdx)
 		} else {
 			// RecordInits saturated (512): rewrite 1-word OP_INITRECORD in place to OP_SETTABLEKS.
-			code.SetOpCode(p.pc, OP_SETTABLEKS)
-			code.SetB(p.pc, opRkAsk(p.keyIdx))
+			code.SetOpCode(int(p.pc), OP_SETTABLEKS)
+			code.SetB(int(p.pc), opRkAsk(int(p.keyIdx)))
 		}
 	}
 	if shouldmove(ec, tablereg) {

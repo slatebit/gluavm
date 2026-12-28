@@ -213,38 +213,77 @@ const (
 	icFlagTransition uint32 = 1 << 30
 	icModeMask       uint32 = icFlagShape | icFlagTransition
 
-	icBitToggle   uint32 = 1 << 12 // toggles 2-way Shape IC victim slot on 3+ polymorphism
-	icSlotMask    uint32 = 0x3f    // 6 bits: 0..31 live/own-nil slot; 63 = icSlotMissing
+	icModeDict       uint32 = 0
+	icModeTransition uint32 = icFlagTransition
+	icModeShape      uint32 = icFlagShape
+	icModeProto      uint32 = icFlagShape | icFlagTransition
+
+	icBitToggle   uint32 = 1 << 12 // toggles 2-way Shape/Proto IC victim slot on 3+ polymorphism
+	icSlotMask    uint32 = 0x3f    // 6 bits: 0..31 live/own-nil/proto slot; 63 = icSlotMissing
 	icSlot1Shift         = 6
 	icSlotMissing uint32 = 63 // read-only sentinel: key structurally absent from shape
 
-	// Shape-mode-only metadata bits in [16:13] (invisible to mainLoop hits and Dict mode).
-	icShapeTransShift        = 13
-	icShapeTransMask  uint32 = 3 << icShapeTransShift // [14:13]: 2-bit transition pressure counter
-	icShapeTransStep  uint32 = 1 << icShapeTransShift
-	icWay0LowPrio     uint32 = 1 << 15 // way 0 installed by a nil/missing read
-	icWay1LowPrio     uint32 = 1 << 16 // way 1 installed by a nil/missing read
+	// Shape-mode-only metadata bits in [23:13] (invisible to mainLoop hits and Dict mode).
+	// On write PCs [14:13] counts Transition pressure; on read PCs [22:17] counts cumulative
+	// Proto accesses when a positive own-field way is active (preserving ownSlot + MustBeNil
+	// coexistence), and bit 23 marks a MustBeNil entry demoted from a failing Proto IC.
+	icShapeTransShift          = 13
+	icShapeTransMask    uint32 = 3 << icShapeTransShift // [14:13]: 2-bit transition pressure counter
+	icShapeTransStep    uint32 = 1 << icShapeTransShift
+	icWay0LowPrio       uint32 = 1 << 15 // way 0 installed by a nil/missing read
+	icWay1LowPrio       uint32 = 1 << 16 // way 1 installed by a nil/missing read
+	icShapeProtoShift          = 17
+	icShapeProtoMask    uint32 = 0x3f << icShapeProtoShift // [22:17]: 6-bit cumulative Proto pressure (64 visits)
+	icShapeProtoStep    uint32 = 1 << icShapeProtoShift
+	icShapeProtoDemoted uint32 = 1 << 23 // [23]: MustBeNil demoted after Proto validation failures
 
 	icTransIdxShift        = 6
 	icTransIdxMask  uint32 = 0xfff // 12 bits [17:6]: 1..4095 index into shapePool.nodes
 
-	icColdWarmupThreshold uint8 = 4 // defer 8 KiB private IC alloc on cold missing/transition misses
+	// Proto-mode-only metadata bits in [29:13] (mode 11: icModeProto).
+	// Layout: [31:30]=11, [29:28]=way0 fail count, [27:26]=way1 fail count,
+	// [25:24]=low-prio/overflow downgrade pressure, [23]=reserved,
+	// [22:18]=indexSlot1, [17:13]=indexSlot0, [12]=toggle,
+	// [11:6]=mtSlot1, [5:0]=mtSlot0.
+	icProtoIdx0Shift            = 13
+	icProtoIdx1Shift            = 18
+	icProtoIdxMask       uint32 = 0x1f // 5 bits: 0..31 ("__index" slot in metatable shape)
+	icProtoLowEvictShift        = 24
+	icProtoLowEvictMask  uint32 = 3 << icProtoLowEvictShift // [25:24]: 2-bit unrelated missing/overflow counter
+	icProtoLowEvictStep  uint32 = 1 << icProtoLowEvictShift
+	icProtoWay1FailShift        = 26
+	icProtoWay1FailMask  uint32 = 3 << icProtoWay1FailShift // [27:26]: 2-bit way 1 validation failure counter
+	icProtoWay1FailStep  uint32 = 1 << icProtoWay1FailShift
+	icProtoWay0FailShift        = 28
+	icProtoWay0FailMask  uint32 = 3 << icProtoWay0FailShift // [29:28]: 2-bit way 0 validation failure counter
+	icProtoWay0FailStep  uint32 = 1 << icProtoWay0FailShift
+
+	icColdWarmupThreshold uint8 = 4 // defer private IC alloc on cold missing/transition/proto misses
 )
 
 type fieldIC struct {
 	protoID uint64
-	a       uint64 // Dict: tb.icID; Shape: shapeID[0]; Transition: fromShapeID
-	b       uint64 // Dict: tb.ver;  Shape: shapeID[1]; Transition: toShapeID
+	a       uint64 // Dict: tb.icID; Shape: shapeID[0]; Transition: fromShapeID; Proto: (recvSID0<<32)|mtSID0
+	b       uint64 // Dict: tb.ver;  Shape: shapeID[1]; Transition: toShapeID;   Proto: (recvSID1<<32)|mtSID1
 	pc      uint32
-	data    uint32 // 00: raw Dict slot (<1<<30); 10: Shape 2-way; 01: [17:6]=toIdx, [5:0]=newSlot
+	data    uint32 // 00: raw Dict slot (<1<<30); 01: Transition; 10: Shape 2-way; 11: Proto 2-way
 }
 
 const fieldICSize = 256
 const fieldICMask = fieldICSize - 1
 
+// fieldICTable stores the per-LState 256-entry inline cache alongside 1 byte of
+// cold-path per-slot adaptive mode-switch state (aux) so different IC slots never
+// interfere with each other. entries is at offset 0 so hot-path indexing compiles
+// identically to a plain array pointer. Both fields are pointer-free (GC noscan).
+type fieldICTable struct {
+	entries [fieldICSize]fieldIC
+	aux     [fieldICSize]uint8 // [7:6]=backoff level (0..3 -> thresh 4<<b), [5:0]=miss count
+}
+
 // emptyFieldIC is a read-only zeroed IC table shared by newly created coroutines
 // until their first field/global access lazily allocates a private IC table.
-var emptyFieldIC [fieldICSize]fieldIC
+var emptyFieldIC fieldICTable
 
 const (
 	iterSecArray uint8 = 0
@@ -280,7 +319,7 @@ type LState struct {
 	cCallDepth   int
 	ctx          context.Context
 	ctxCancelFn  context.CancelFunc
-	ic           *[fieldICSize]fieldIC
+	ic           *fieldICTable
 	iterCache    [4]iterCursor
 	nextTableID  uint64
 	maxTableID   uint64

@@ -770,3 +770,250 @@ func BenchmarkVM_TransitionAfterOverwrite(b *testing.B) {
 		end
 	`, nil)
 }
+
+// 11. Phase 3: 2-way Proto IC, global fast path, mixed & non-self metatable benchmarks
+
+func BenchmarkVM_OOPPoly2(b *testing.B) {
+	runBenchLua(b, `
+		local A = {}
+		A.__index = A
+		function A:step(v) return self.x + v end
+		local B = {}
+		B.__index = B
+		function B:step(v) return self.y + v end
+		local items = {
+			setmetatable({ x = 1 }, A),
+			setmetatable({ a = 0, y = 2 }, B),
+			setmetatable({ x = 3 }, A),
+			setmetatable({ a = 0, y = 4 }, B),
+		}
+		function run()
+			local s = 0
+			for iter = 1, 250 do
+				for i = 1, 4 do
+					s = s + items[i]:step(i)
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_OOPPoly2Skewed(b *testing.B) {
+	runBenchLua(b, `
+		local A = {}
+		A.__index = A
+		function A:step(v) return self.x + v end
+		local B = {}
+		B.__index = B
+		function B:step(v) return self.y + v end
+		local items = {
+			setmetatable({ x = 1 }, A),
+			setmetatable({ a = 0, y = 2 }, B),
+			setmetatable({ a = 0, y = 3 }, B),
+			setmetatable({ a = 0, y = 4 }, B),
+			setmetatable({ a = 0, y = 5 }, B),
+		}
+		function run()
+			local s = 0
+			for iter = 1, 200 do
+				for i = 1, 5 do
+					s = s + items[i]:step(i)
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_ProtoGetKS(b *testing.B) {
+	runBenchLua(b, `
+		local M = { DEFAULT_SPEED = 42, SCALE = 3 }
+		M.__index = M
+		local o = setmetatable({ x = 1, y = 2 }, M)
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = s + o.DEFAULT_SPEED + o.SCALE
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_GlobalReadWrite(b *testing.B) {
+	runBenchLua(b, `
+		gx, gy, gz = 1, 2, 3
+		function run()
+			for i = 1, 2000 do
+				gx = gx + gy
+				gy = gy + gz
+				gz = gz + 1
+			end
+			return gz
+		end
+	`, nil)
+}
+
+func BenchmarkVM_MixedOwnProto(b *testing.B) {
+	runBenchLua(b, `
+		local M = {}
+		M.__index = M
+		function M:eval() return 1 end
+		local a = setmetatable({ x = 1 }, M)
+		local b = { x = 2, eval = function(self) return 2 end }
+		local function invoke(o) return o:eval() end
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				s = s + invoke(a) + invoke(b)
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_FuncIndex(b *testing.B) {
+	runBenchLua(b, `
+		local mt = { __index = function(t, k) return 7 end }
+		local o = setmetatable({ x = 1 }, mt)
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = s + o.missing
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_NonSelfTableIndex(b *testing.B) {
+	runBenchLua(b, `
+		local proto = { val = 11 }
+		local mt = { __index = proto }
+		local o = setmetatable({ x = 1 }, mt)
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = s + o.val
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_InheritanceChain(b *testing.B) {
+	runBenchLua(b, `
+		local Base = {}
+		Base.__index = Base
+		function Base:eval() return self.x + 1 end
+		local Sub = setmetatable({}, Base)
+		Sub.__index = Sub
+		local o = setmetatable({ x = 5 }, Sub)
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = s + o:eval()
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_NewIndexOnly(b *testing.B) {
+	runBenchLua(b, `
+		local mt = { __newindex = function(t, k, v) rawset(t, k, v) end }
+		local o = setmetatable({ x = 1 }, mt)
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				if o.missing then s = s + 1 end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_MixedProtoDict1to4(b *testing.B) {
+	runBenchLua(b, `
+		local M = {}
+		M.__index = M
+		function M:eval() return 1 end
+		local p = setmetatable({ x = 1 }, M)
+		local d = { [false] = 2 }
+		d.eval = function(self) return 2 end
+		local items = { p, d, d, d, d }
+		function run()
+			local s = 0
+			for iter = 1, 200 do
+				for i = 1, 5 do
+					s = s + items[i]:eval()
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_MixedProtoDict4to4(b *testing.B) {
+	runBenchLua(b, `
+		local M = {}
+		M.__index = M
+		function M:eval() return 1 end
+		local p = setmetatable({ x = 1 }, M)
+		local d = { [false] = 2 }
+		d.eval = function(self) return 2 end
+		local items = { p, p, p, p, d, d, d, d }
+		function run()
+			local s = 0
+			for iter = 1, 125 do
+				for i = 1, 8 do
+					s = s + items[i]:eval()
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_SameShapeMixedIndex(b *testing.B) {
+	runBenchLua(b, `
+		local M = { x = 1, __index = nil }
+		M.__index = M
+		local N = { x = 2, __index = { x = 42 } }
+		local p = setmetatable({ a = 1 }, M)
+		local d = setmetatable({ a = 2 }, N)
+		local items = { p, d, p, d }
+		local function get(o) return o.x end
+		function run()
+			local s = 0
+			for iter = 1, 250 do
+				for i = 1, 4 do
+					s = s + get(items[i])
+				end
+			end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_SameShapeMixedIndex1to4(b *testing.B) {
+	runBenchLua(b, `
+		local M = { x = 1, __index = nil }
+		M.__index = M
+		local N = { x = 2, __index = { x = 42 } }
+		local p = setmetatable({ a = 1 }, M)
+		local d = setmetatable({ a = 2 }, N)
+		local items = { p, d, d, d, d }
+		local function get(o) return o.x end
+		function run()
+			local s = 0
+			for iter = 1, 200 do
+				for i = 1, 5 do
+					s = s + get(items[i])
+				end
+			end
+			return s
+		end
+	`, nil)
+}
