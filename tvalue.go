@@ -132,10 +132,10 @@ func valChannel(ch LChannel) tvalue {
 // Zero-write-barrier slot setters when destination previously held a non-pointer.
 
 func setSlotNumber(slot *tvalue, n LNumber) {
+	slot.bits = math.Float64bits(float64(n))
 	if slot.ptr != nil {
 		slot.ptr = nil
 	}
-	slot.bits = math.Float64bits(float64(n))
 }
 
 func setSlotNil(slot *tvalue) {

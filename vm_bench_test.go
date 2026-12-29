@@ -3,6 +3,7 @@ package lua
 import (
 	"context"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -1174,4 +1175,410 @@ func BenchmarkVM_FileLinesShort(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// 12. Dispatch coverage probes (strings, dynamic keys, #t, pairs variants, NEWTABLE, globals, pow)
+
+func BenchmarkVM_CompareShort(b *testing.B) {
+	runBenchLua(b, `
+		local a, b, c = "abc", "abd", "ab" .. "c"
+		function run()
+			local n = 0
+			for i = 1, 2000 do
+				if a < b and a <= b and a == c then
+					n = n + 1
+				end
+			end
+			return n
+		end
+		assert(run() == 2000)
+	`, nil)
+}
+
+func BenchmarkVM_DynWrite(b *testing.B) {
+	runBenchLua(b, `
+		local t = { a = 2, b = 3 }
+		local k = "a"
+		function run()
+			for i = 1, 2000 do
+				t[k] = i
+			end
+			return t[k]
+		end
+		assert(run() == 2000)
+	`, nil)
+}
+
+func BenchmarkVM_DynRead(b *testing.B) {
+	runBenchLua(b, `
+		local t = { a = 2, b = 3 }
+		local k = "a"
+		function run()
+			local s = 0
+			for i = 1, 2000 do
+				s = s + t[k]
+			end
+			return s
+		end
+		assert(run() == 4000)
+	`, nil)
+}
+
+func BenchmarkVM_ArrayHoleMetaIndex(b *testing.B) {
+	runBenchLua(b, `
+		local t = setmetatable({ 1, 2, 3, 4 }, { __index = function() return 5 end })
+		t[2] = nil
+		local k = 2
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = s + t[k]
+			end
+			return s
+		end
+		assert(run() == 5000)
+	`, nil)
+}
+
+func BenchmarkVM_DenseLen(b *testing.B) {
+	runBenchLua(b, `
+		local t = { 1, 2, 3, 4 }
+		function run()
+			local s = 0
+			for i = 1, 2000 do
+				s = s + #t
+			end
+			return s
+		end
+		assert(run() == 8000)
+	`, nil)
+}
+
+func BenchmarkVM_EmptyLen(b *testing.B) {
+	runBenchLua(b, `
+		local t = {}
+		function run()
+			local s = 0
+			for i = 1, 2000 do
+				s = s + #t
+			end
+			return s
+		end
+		assert(run() == 0)
+	`, nil)
+}
+
+func BenchmarkVM_SparseTailLen(b *testing.B) {
+	runBenchLua(b, `
+		local t = {}
+		for i = 1, 64 do t[i] = i end
+		for i = 33, 64 do t[i] = nil end
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = s + #t
+			end
+			return s
+		end
+		assert(run() == 32000)
+	`, nil)
+}
+
+func BenchmarkVM_MixedIntHashLen(b *testing.B) {
+	runBenchLua(b, `
+		local t = {}
+		t[64] = 64
+		for i = 1, 63 do t[i] = i end
+		assert(#t == 64)
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = s + #t
+			end
+			return s
+		end
+		assert(run() == 64000)
+	`, nil)
+}
+
+func BenchmarkVM_MetaLen(b *testing.B) {
+	runBenchLua(b, `
+		local t = setmetatable({ 1, 2, 3 }, { __len = function() return 9 end })
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = s + #t
+			end
+			return s
+		end
+		assert(run() == 9000)
+	`, nil)
+}
+
+func BenchmarkVM_PairsDense(b *testing.B) {
+	runBenchLua(b, `
+		local t = {}
+		for i = 1, 2000 do t[i] = i end
+		function run()
+			local s = 0
+			for k, v in pairs(t) do
+				s = s + v
+			end
+			return s
+		end
+		assert(run() == 2001000)
+	`, nil)
+}
+
+func BenchmarkVM_PairsSmallRecord(b *testing.B) {
+	runBenchLua(b, `
+		local t = { x = 1, y = 2, z = 3 }
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				for k, v in pairs(t) do
+					s = s + v
+				end
+			end
+			return s
+		end
+		assert(run() == 3000)
+	`, nil)
+}
+
+func BenchmarkVM_Pairs1Var(b *testing.B) {
+	runBenchLua(b, `
+		local t = {}
+		for i = 1, 1000 do t[i] = i end
+		function run()
+			local n = 0
+			for k in pairs(t) do
+				n = n + 1
+			end
+			return n
+		end
+		assert(run() == 1000)
+	`, nil)
+}
+
+func BenchmarkVM_PairsKeyDict(b *testing.B) {
+	runBenchLua(b, `
+		local t = {}
+		for i = 1, 64 do t["key_" .. i] = i end
+		function run()
+			local n = 0
+			for r = 1, 50 do
+				for k in pairs(t) do
+					n = n + 1
+				end
+			end
+			return n
+		end
+		assert(run() == 3200)
+	`, nil)
+}
+
+func BenchmarkVM_PairsSparseTailMixed(b *testing.B) {
+	runBenchLua(b, `
+		local t = { tag = 1 }
+		for i = 1, 4096 do t[i] = i end
+		for i = 2, 4096 do t[i] = nil end
+		function run()
+			local s = 0
+			for r = 1, 20 do
+				for k, v in pairs(t) do
+					s = s + v
+				end
+			end
+			return s
+		end
+		assert(run() == 40)
+	`, nil)
+}
+
+func BenchmarkVM_NewTableEmpty(b *testing.B) {
+	L, fn := benchLuaFunc(b, `
+		function run()
+			local n = 0
+			for i = 1, 500 do
+				local t = {}
+				if t then n = n + 1 end
+			end
+			return n
+		end
+		assert(run() == 500)
+	`, nil)
+	defer L.Close()
+	if !protoHasOpcode(fn.Proto, OP_NEWTABLE) {
+		b.Fatalf("expected OP_NEWTABLE in NewTableEmpty")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		L.Push(fn)
+		L.Call(0, 1)
+		L.Pop(1)
+	}
+}
+
+func BenchmarkVM_NewTableArray(b *testing.B) {
+	L, fn := benchLuaFunc(b, `
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				local t = { i, i + 1, i + 2, i + 3 }
+				s = s + t[1]
+			end
+			return s
+		end
+		assert(run() == 125250)
+	`, nil)
+	defer L.Close()
+	if !protoHasOpcode(fn.Proto, OP_NEWTABLE) {
+		b.Fatalf("expected OP_NEWTABLE in NewTableArray")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		L.Push(fn)
+		L.Call(0, 1)
+		L.Pop(1)
+	}
+}
+
+func BenchmarkVM_NewTableDynamicKey(b *testing.B) {
+	L, fn := benchLuaFunc(b, `
+		local k = "dyn"
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				local t = { [k] = i }
+				s = s + t[k]
+			end
+			return s
+		end
+		assert(run() == 125250)
+	`, nil)
+	defer L.Close()
+	if !protoHasOpcode(fn.Proto, OP_NEWTABLE) {
+		b.Fatalf("expected OP_NEWTABLE in NewTableDynamicKey")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		L.Push(fn)
+		L.Call(0, 1)
+		L.Pop(1)
+	}
+}
+
+func BenchmarkVM_GlobalChurn(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				churn_g = i
+				s = s + churn_g
+				churn_g = nil
+			end
+			return s
+		end
+		assert(run() == 500500)
+	`, nil)
+}
+
+func BenchmarkVM_GlobalMissing(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local n = 0
+			for i = 1, 2000 do
+				if never_defined_global == nil then
+					n = n + 1
+				end
+			end
+			return n
+		end
+		assert(run() == 2000)
+	`, nil)
+}
+
+func BenchmarkVM_PowerTwo(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 2000 do
+				s = s + (i ^ 2)
+			end
+			return s
+		end
+		assert(run() == 2668667000)
+	`, nil)
+}
+
+func BenchmarkVM_PowerGeneral(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = s + ((i + 0.5) ^ 1.35)
+			end
+			return s
+		end
+		assert(run() > 0)
+	`, nil)
+}
+
+func BenchmarkVM_MetaOnlyFast(b *testing.B) {
+	runBenchLua(b, `
+		local proto = { val = 11 }
+		local mt = { __index = proto }
+		local a = setmetatable({ x = 1, val = nil }, mt)
+		local b = setmetatable({ y = 2, val = 7 }, mt)
+		local function readVal(o)
+			return o.val
+		end
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = s + readVal(a) + readVal(b)
+			end
+			return s
+		end
+		assert(run() == 18000)
+	`, nil)
+}
+
+func BenchmarkVM_NumberPtrOverwrite(b *testing.B) {
+	L := NewState()
+	defer L.Close()
+	L.SetTop(64)
+	slots := L.reg.array[:64:64]
+	tb := newLTable(0, 0)
+	tvTb := valTable(tb)
+	var hits int
+	for i := range slots {
+		slots[i] = tvTb
+	}
+	for i := range slots {
+		if slots[i].ptr != nil {
+			hits++
+		}
+		setSlotNumber(&slots[i], LNumber(i))
+	}
+	if hits != len(slots) {
+		b.Fatalf("expected 100%% ptr overwrite hit rate, got %d/%d", hits, len(slots))
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := range slots {
+			slots[j] = tvTb
+			setSlotNumber(&slots[j], LNumber(j))
+		}
+	}
+	b.StopTimer()
+	if !slots[63].isNumber() || slots[63].number() != 63 || slots[63].ptr != nil {
+		b.Fatalf("unexpected final slot state: %+v", slots[63])
+	}
+	runtime.KeepAlive(L)
 }

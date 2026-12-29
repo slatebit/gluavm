@@ -1170,9 +1170,11 @@ func (ls *LState) callR(nargs, nret, rbase int) {
 		ls.cCallDepth--
 	}()
 	if fn.IsG {
-		if ls.ctx != nil && ls.ctx.Err() != nil {
-			ls.RaiseError(ls.ctx.Err().Error())
-			return
+		if ctx := ls.ctx; ctx != nil {
+			if err := ctx.Err(); err != nil {
+				ls.RaiseError(err.Error())
+				return
+			}
 		}
 		ls.reg.SetTop(base + 1 + nargs)
 		callGFunction(ls, false)

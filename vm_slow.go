@@ -7,10 +7,13 @@ import (
 )
 
 //go:noinline
-func checkCtxSlow(L *LState, cf *callFrame, pc int) bool {
-	if L.ctx.Err() != nil {
-		cf.Pc = pc
-		L.RaiseError(L.ctx.Err().Error())
+func checkCtxSlow(L *LState, pc int, ticks *int) bool {
+	*ticks = ctxCheckInterval
+	if err := L.ctx.Err(); err != nil {
+		if cf := L.currentFrame; cf != nil {
+			cf.Pc = pc
+		}
+		L.RaiseError(err.Error())
 		return true
 	}
 	return false
@@ -783,9 +786,28 @@ func opSetTableKSMissV(L *LState, proto *FunctionProto, pc int, icIdx uint64, tb
 }
 
 //go:noinline
-func opGetGlobalShapeV(L *LState, proto *FunctionProto, lbase, A, pc, Bx int, env *LTable) ([]tvalue, *callFrame) {
-	icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
+func opGetGlobalMissV(L *LState, proto *FunctionProto, dst, pc, Bx int, icIdx uint64, env *LTable) ([]tvalue, *callFrame) {
+	if env.record == nil {
+		key := proto.stringConstants[Bx]
+		h := proto.strConstHashes[Bx]
+		v, slot, hit := env.rawGetStringHashIC(key, h)
+		if hit {
+			L.storeDictFieldIC(icIdx, env.icID, proto.icID, uint32(pc), env.ver, slot)
+			L.reg.array[dst] = v
+			return L.reg.array, L.currentFrame
+		}
+		if env.Metatable != LNil {
+			L.currentFrame.Pc = pc
+			v = L.getFieldStringHashV(valTable(env), key, h)
+			arr := L.reg.array
+			arr[dst] = v
+			return arr, L.currentFrame
+		}
+		L.reg.array[dst] = v
+		return L.reg.array, L.currentFrame
+	}
 	rec := env.record
+	L.currentFrame.Pc = pc
 	sid := rec.shapeID
 	ic := &L.ic.entries[icIdx]
 	if ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icModeMask) == icModeShape {
@@ -801,12 +823,12 @@ func opGetGlobalShapeV(L *LState, proto *FunctionProto, lbase, A, pc, Bx int, en
 		if hit {
 			if slot != icSlotMissing {
 				if v := rec.slots[slot]; !v.isNil() {
-					L.reg.array[lbase+A] = v
+					L.reg.array[dst] = v
 					return L.reg.array, L.currentFrame
 				}
 			}
 			if env.Metatable == LNil {
-				setSlotNil(&L.reg.array[lbase+A])
+				setSlotNil(&L.reg.array[dst])
 				return L.reg.array, L.currentFrame
 			}
 			key := proto.stringConstants[Bx]
@@ -815,12 +837,12 @@ func opGetGlobalShapeV(L *LState, proto *FunctionProto, lbase, A, pc, Bx int, en
 				if mt, ok := env.Metatable.(*LTable); ok && mt != nil {
 					mi := mt.fastMetaV(mmIndex, "__index", mmHashIndex)
 					if mi.isNil() {
-						setSlotNil(&L.reg.array[lbase+A])
+						setSlotNil(&L.reg.array[dst])
 						return L.reg.array, L.currentFrame
 					}
 					if mi.isTable() {
 						if mv := mi.table().rawGetStringHashV(key, h); !mv.isNil() {
-							L.reg.array[lbase+A] = mv
+							L.reg.array[dst] = mv
 							return L.reg.array, L.currentFrame
 						}
 					}
@@ -828,7 +850,7 @@ func opGetGlobalShapeV(L *LState, proto *FunctionProto, lbase, A, pc, Bx int, en
 			}
 			v := L.getFieldStringHashV(valTable(env), key, h)
 			arr := L.reg.array
-			arr[lbase+A] = v
+			arr[dst] = v
 			return arr, L.currentFrame
 		}
 	}
@@ -837,7 +859,7 @@ func opGetGlobalShapeV(L *LState, proto *FunctionProto, lbase, A, pc, Bx int, en
 	if slot, ok := rec.shape.lookup(key, h); ok {
 		if v := rec.slots[slot]; !v.isNil() {
 			L.storeShapeFieldIC(icIdx, sid, proto.icID, uint32(pc), uint32(slot))
-			L.reg.array[lbase+A] = v
+			L.reg.array[dst] = v
 			return L.reg.array, L.currentFrame
 		}
 		L.storeShapeLowPrioFieldIC(icIdx, sid, proto.icID, uint32(pc), uint32(slot))
@@ -845,19 +867,35 @@ func opGetGlobalShapeV(L *LState, proto *FunctionProto, lbase, A, pc, Bx int, en
 		L.storeShapeLowPrioFieldIC(icIdx, sid, proto.icID, uint32(pc), icSlotMissing)
 	}
 	if env.Metatable == LNil {
-		setSlotNil(&L.reg.array[lbase+A])
+		setSlotNil(&L.reg.array[dst])
 		return L.reg.array, L.currentFrame
 	}
 	v := L.getFieldStringHashV(valTable(env), key, h)
 	arr := L.reg.array
-	arr[lbase+A] = v
+	arr[dst] = v
 	return arr, L.currentFrame
 }
 
 //go:noinline
-func opSetGlobalShapeV(L *LState, proto *FunctionProto, pc, Bx int, env *LTable, val tvalue) ([]tvalue, *callFrame) {
-	icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
+func opSetGlobalMissV(L *LState, proto *FunctionProto, pc, Bx int, env *LTable, val tvalue) ([]tvalue, *callFrame) {
+	if env.record == nil {
+		key := proto.stringConstants[Bx]
+		h := proto.strConstHashes[Bx]
+		if env.Metatable == LNil {
+			slot, existed := env.rawSetStringHashV(key, h, val)
+			if existed && !val.isNil() {
+				icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
+				L.storeDictFieldIC(icIdx, env.icID, proto.icID, uint32(pc), env.ver, slot)
+			}
+			return L.reg.array, L.currentFrame
+		}
+		L.currentFrame.Pc = pc
+		L.setFieldStringHashV(valTable(env), key, h, val)
+		return L.reg.array, L.currentFrame
+	}
 	rec := env.record
+	icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
+	L.currentFrame.Pc = pc
 	if !val.isNil() {
 		sid := rec.shapeID
 		ic := &L.ic.entries[icIdx]
@@ -904,17 +942,33 @@ func opSetGlobalShapeV(L *LState, proto *FunctionProto, pc, Bx int, env *LTable,
 }
 
 //go:noinline
-func opGetFieldStringSlowV(L *LState, dst int, obj tvalue, key string, hash uint32) ([]tvalue, *callFrame) {
-	v := L.getFieldStringHashV(obj, key, hash)
-	arr := L.reg.array
-	arr[dst] = v
-	return arr, L.currentFrame
+func opNewTableV(L *LState, dst, B, C int) {
+	L.reg.array[dst] = valTable(L.newTable(fb2Int(B), fb2Int(C)))
 }
 
 //go:noinline
-func opSetFieldStringSlowV(L *LState, obj tvalue, key string, hash uint32, val tvalue) ([]tvalue, *callFrame) {
-	L.setFieldStringHashV(obj, key, hash, val)
-	return L.reg.array, L.currentFrame
+func opPowV(L *LState, proto *FunctionProto, lbase, A, B, C, pc int) ([]tvalue, *callFrame) {
+	regArr := L.reg.array
+	var lhs, rhs tvalue
+	if (B & opBitRk) != 0 {
+		lhs = proto.kvals[B & ^opBitRk]
+	} else {
+		lhs = regArr[lbase+B]
+	}
+	if (C & opBitRk) != 0 {
+		rhs = proto.kvals[C & ^opBitRk]
+	} else {
+		rhs = regArr[lbase+C]
+	}
+	if lhs.isNumber() && rhs.isNumber() {
+		setSlotNumber(&regArr[lbase+A], LNumber(math.Pow(float64(lhs.number()), float64(rhs.number()))))
+		return regArr, L.currentFrame
+	}
+	L.currentFrame.Pc = pc
+	v := objectArithV(L, OP_POW, lhs, rhs)
+	arr := L.reg.array
+	arr[lbase+A] = v
+	return arr, L.currentFrame
 }
 
 //go:noinline
@@ -1112,7 +1166,30 @@ func opUnmStoreSlowV(L *LState, dst int, unaryv tvalue) ([]tvalue, *callFrame) {
 }
 
 //go:noinline
-func opLenStoreSlowV(L *LState, dst int, lv tvalue) ([]tvalue, *callFrame) {
+func opLenStoreSlowV(L *LState, dst int, lv tvalue, pc int) ([]tvalue, *callFrame) {
+	if lv.isTable() {
+		tb := lv.table()
+		noMeta := tb.Metatable == LNil
+		if !noMeta {
+			if mt, ok := tb.Metatable.(*LTable); ok && mt != nil && (mt.nomm&mmLen) != 0 {
+				noMeta = true
+			}
+		}
+		if noMeta {
+			n := len(tb.array)
+			if n > 0 && tb.array[n-1].isNil() {
+				setSlotNumber(&L.reg.array[dst], LNumber(tb.lenArraySparse()))
+				return L.reg.array, L.currentFrame
+			}
+			if tb.intHashCount == 0 {
+				setSlotNumber(&L.reg.array[dst], LNumber(n))
+				return L.reg.array, L.currentFrame
+			}
+			setSlotNumber(&L.reg.array[dst], LNumber(tb.Len()))
+			return L.reg.array, L.currentFrame
+		}
+	}
+	L.currentFrame.Pc = pc
 	v := opLenSlowV(L, lv)
 	arr := L.reg.array
 	arr[dst] = v
@@ -1165,11 +1242,20 @@ func opForPrepErrorV(L *LState, r0 tvalue) {
 }
 
 //go:noinline
-func opTForLoopPairsMissV(regArr []tvalue, tb *LTable, ctrl tvalue, ic *iterCursor, RA, C int) bool {
-	rk, rv, sec, nextIdx, found := tb.nextCursorV(ctrl)
+func opTForLoopPairsMissV(L *LState, tb *LTable, ctrl tvalue, ic *iterCursor, RA, C int, arrayExhausted bool) bool {
+	var rk, rv tvalue
+	var sec uint8
+	var nextIdx int
+	var found bool
+	if arrayExhausted {
+		rk, rv, sec, nextIdx, found = tb.firstNonArrayCursorV()
+	} else {
+		rk, rv, sec, nextIdx, found = tb.nextCursorV(ctrl)
+	}
 	if !found {
 		return false
 	}
+	regArr := L.reg.array
 	regArr[RA+2] = rk
 	regArr[RA+3] = rk
 	if C >= 2 {
@@ -1235,7 +1321,9 @@ func opSetListSlowV(reg *registry, regArr []tvalue, proto *FunctionProto, lbase,
 }
 
 //go:noinline
-func opClosureSlowV(L *LState, cf *callFrame, proto *FunctionProto, code []uint32, regArr []tvalue, lbase, A, Bx, pc int) int {
+func opClosureSlowV(L *LState, cf *callFrame, proto *FunctionProto, lbase, A, Bx, pc int) int {
+	code := proto.Code
+	regArr := L.reg.array
 	subProto := proto.FunctionPrototypes[Bx]
 	nup := int(subProto.NumUpvalues)
 	closure := newLFunctionL(subProto, cf.Fn.Env, nup)

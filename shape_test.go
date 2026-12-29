@@ -723,7 +723,7 @@ func TestShapeCompilerBoundaries(t *testing.T) {
 		}
 	}
 
-	// 8. Shape setfenv global reads/writes populate Shape IC via opGetGlobalShapeV/opSetGlobalShapeV
+	// 8. Shape setfenv global reads/writes populate Shape IC via opGetGlobalMissV/opSetGlobalMissV
 	// and respect metatables on Shape env.
 	{
 		Lenv := NewState()
@@ -3608,7 +3608,7 @@ func TestProtoICMaxTableGetLoopAllPaths(t *testing.T) {
 	// Build a script covering:
 	// 1. OP_SELF (Proto IC warm + cold)
 	// 2. OP_GETTABLEKS (Proto IC, own-nil, Dict receiver)
-	// 3. opGetGlobalShapeV (setfenv Shape env, cold + warm!)
+	// 3. opGetGlobalMissV (setfenv Shape env, cold + warm!)
 	// 4. High-RK (>256 constants) OP_GETTABLEKS & OP_SELF
 	// 5. Function __index (must succeed at MaxTableGetLoop == 1)
 	// 6. Empty metatable without __index (must return nil at MaxTableGetLoop == 1)

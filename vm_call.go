@@ -4,9 +4,11 @@ import "fmt"
 
 //go:noinline
 func opCallMetaV(L *LState, lv tvalue, RA, nargs, nret int) bool {
-	if L.ctx != nil && L.ctx.Err() != nil {
-		L.RaiseError(L.ctx.Err().Error())
-		return true
+	if ctx := L.ctx; ctx != nil {
+		if err := ctx.Err(); err != nil {
+			L.RaiseError(err.Error())
+			return true
+		}
 	}
 	callable, meta := L.metaCallV(lv)
 	caller := L.currentFrame
@@ -37,11 +39,14 @@ func opCallMetaV(L *LState, lv tvalue, RA, nargs, nret int) bool {
 }
 
 //go:noinline
-func opTailCallSlowV(L *LState, cf *callFrame, lv tvalue, RA, nargs, baseSp int) bool {
-	if L.ctx != nil && L.ctx.Err() != nil {
-		L.RaiseError(L.ctx.Err().Error())
-		return true
+func opTailCallSlowV(L *LState, lv tvalue, RA, nargs, baseSp int) bool {
+	if ctx := L.ctx; ctx != nil {
+		if err := ctx.Err(); err != nil {
+			L.RaiseError(err.Error())
+			return true
+		}
 	}
+	cf := L.currentFrame
 	var callable *LFunction
 	var meta bool
 	if lv.isFunction() {
@@ -90,6 +95,7 @@ func opTailCallSlowV(L *LState, cf *callFrame, lv tvalue, RA, nargs, baseSp int)
 		}
 	} else {
 		callable, meta = L.metaCallV(lv)
+		cf = L.currentFrame
 	}
 	if callable == nil {
 		L.RaiseError("attempt to call a non-function object")
@@ -298,9 +304,11 @@ func switchToParentThread(L *LState, nargs int, haserror bool, kill bool) {
 func callGFunction(L *LState, tailcall bool) bool {
 	frame := L.currentFrame
 	gfnret := frame.Fn.GFunction(L)
-	if L.ctx != nil && L.ctx.Err() != nil {
-		L.RaiseError(L.ctx.Err().Error())
-		return true
+	if ctx := L.ctx; ctx != nil {
+		if err := ctx.Err(); err != nil {
+			L.RaiseError(err.Error())
+			return true
+		}
 	}
 
 	if gfnret < 0 {
@@ -310,8 +318,8 @@ func callGFunction(L *LState, tailcall bool) bool {
 
 	if tailcall {
 		L.currentFrame = L.RemoveCallerFrame()
-		frame = L.currentFrame
 	}
+	frame = L.currentFrame
 
 	wantret := frame.NRet
 	if wantret == MultRet {

@@ -1010,20 +1010,25 @@ func (tb *LTable) nextV(key tvalue) (tvalue, tvalue) {
 
 // --- Public drop-in LTable API ---
 
+func (tb *LTable) lenArraySparse() int {
+	arr := tb.array
+	i, j := 0, len(arr)
+	for j-i > 1 {
+		m := int(uint(i+j) >> 1)
+		if arr[m-1].isNil() {
+			j = m
+		} else {
+			i = m
+		}
+	}
+	return i
+}
+
 // Len returns length of this LTable without using __len.
 func (tb *LTable) Len() int {
 	j := len(tb.array)
 	if j > 0 && tb.array[j-1].isNil() {
-		i := 0
-		for j-i > 1 {
-			m := int(uint(i+j) >> 1)
-			if tb.array[m-1].isNil() {
-				j = m
-			} else {
-				i = m
-			}
-		}
-		return i
+		return tb.lenArraySparse()
 	}
 	if tb.intHashCount == 0 {
 		return j
