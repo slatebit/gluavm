@@ -186,8 +186,8 @@ func TestSparseIntGetTableIBounds(t *testing.T) {
 
 	tb := L.NewTable()
 	tb.RawSetInt(255, LNumber(42))
-	if len(tb.array) != 0 || tb.intHashCount != 1 {
-		t.Fatalf("expected sparse int table (array=%d, intHashCount=%d)", len(tb.array), tb.intHashCount)
+	if tb.arrayLen() != 0 || tb.intHashCount != 1 {
+		t.Fatalf("expected sparse int table (array=%d, intHashCount=%d)", tb.arrayLen(), tb.intHashCount)
 	}
 
 	for _, tc := range []struct {

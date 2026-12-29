@@ -3,6 +3,7 @@ package lua
 import (
 	"context"
 	"fmt"
+	"unsafe"
 )
 
 type LValueType int
@@ -149,25 +150,33 @@ const (
 	nodeDead
 )
 
+const (
+	nodeFlagArrayEligible uint8 = 1 << 0
+)
+
 type hashNode struct {
 	key   tvalue
 	val   tvalue
 	hash  uint32
 	state uint8
+	flags uint8
 }
 
 type LTable struct {
 	Metatable LValue
 
-	array  []tvalue
-	nodes  []hashNode
-	record *shapeStorage
+	record    *shapeStorage
+	arrData   unsafe.Pointer
+	arrLen    int
+	arrayKind uint8
+	nomm      uint8
+	flags     uint8
+	hashCount uint32
 
-	hashCount    uint32
+	nodes        []hashNode
+	arrCap       int
 	hashUsed     uint32
 	intHashCount uint32
-	nomm         uint8
-	flags        uint8
 
 	removedHigh int
 	ver         uint64
@@ -175,8 +184,22 @@ type LTable struct {
 }
 
 const (
-	tableFlagEverDict uint8 = 1 << 0 // permanently set once a table allocates Dictionary nodes
+	arrKindEmpty uint8 = 0 // arrData == nil, arrLen == 0; arrCap holds deferred pre-alloc hint (>= 0)
+	arrKindNum   uint8 = 1 // arrData -> []uint64 (IEEE-754 float64 bits; tagNil = nil hole), noscan
+	arrKindBool  uint8 = 2 // arrData -> []uint8  (0 = nil hole, 1 = false, 2 = true), noscan
+	arrKindAny   uint8 = 3 // arrData -> []tvalue (general Lua values), scan (terminal)
 )
+
+const (
+	tableFlagEverDict         uint8 = 1 << 0 // permanently set once a table allocates Dictionary nodes
+	tableFlagExplicitArrayCap uint8 = 1 << 1 // set on positive initial acap; cleared on first auto-growth beyond it
+)
+
+func isStandardNoMeta(mt LValue) bool {
+	m, isM := mt.(*LNilType)
+	n, isN := LNil.(*LNilType)
+	return (isN && isM && m == n) || (!isN && mt == LNil)
+}
 
 func (tb *LTable) String() string   { return fmt.Sprintf("table: %p", tb) }
 func (tb *LTable) Type() LValueType { return LTTable }

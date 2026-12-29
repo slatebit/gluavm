@@ -75,6 +75,20 @@ func (m *tableModel) set(k, v LValue) {
 	}
 }
 
+func propValEqual(L *LState, got, want LValue) bool {
+	if gn, okG := got.(LNumber); okG {
+		if wn, okW := want.(LNumber); okW {
+			gf, wf := float64(gn), float64(wn)
+			if math.IsNaN(gf) && math.IsNaN(wf) {
+				return true
+			}
+			return math.Float64bits(gf) == math.Float64bits(wf)
+		}
+		return false
+	}
+	return L.RawEqual(got, want)
+}
+
 func (m *tableModel) checkExact(t testing.TB, L *LState, tb *LTable, universe []LValue, step string) {
 	t.Helper()
 
@@ -82,16 +96,16 @@ func (m *tableModel) checkExact(t testing.TB, L *LState, tb *LTable, universe []
 	for _, k := range universe {
 		want := m.get(k)
 		got := tb.RawGet(k)
-		if !L.RawEqual(got, want) {
+		if !propValEqual(L, got, want) {
 			t.Fatalf("%s: RawGet(%v) = %v, want %v", step, k, got, want)
 		}
 		gotH := tb.RawGetH(k)
-		if !L.RawEqual(gotH, want) {
+		if !propValEqual(L, gotH, want) {
 			t.Fatalf("%s: RawGetH(%v) = %v, want %v", step, k, gotH, want)
 		}
 		if s, ok := k.(LString); ok {
 			gotS := tb.RawGetString(string(s))
-			if !L.RawEqual(gotS, want) {
+			if !propValEqual(L, gotS, want) {
 				t.Fatalf("%s: RawGetString(%q) = %v, want %v", step, string(s), gotS, want)
 			}
 		}
@@ -99,7 +113,7 @@ func (m *tableModel) checkExact(t testing.TB, L *LState, tb *LTable, universe []
 			iv := int(n)
 			if LNumber(iv) == n {
 				gotI := tb.RawGetInt(iv)
-				if !L.RawEqual(gotI, want) {
+				if !propValEqual(L, gotI, want) {
 					t.Fatalf("%s: RawGetInt(%d) = %v, want %v", step, iv, gotI, want)
 				}
 			}
@@ -139,7 +153,7 @@ func (m *tableModel) checkExact(t testing.TB, L *LState, tb *LTable, universe []
 		}
 		seenNext[mk] = true
 		want := m.get(nk)
-		if want == LNil || !L.RawEqual(nv, want) {
+		if want == LNil || !propValEqual(L, nv, want) {
 			t.Fatalf("%s: Next(%v) = (%v, %v), want %v", step, k, nk, nv, want)
 		}
 		k = nk
@@ -160,7 +174,7 @@ func (m *tableModel) checkExact(t testing.TB, L *LState, tb *LTable, universe []
 		}
 		seenFE[mk] = true
 		want := m.get(fk)
-		if want == LNil || !L.RawEqual(fv, want) {
+		if want == LNil || !propValEqual(L, fv, want) {
 			t.Fatalf("%s: ForEach yielded (%v, %v), want %v", step, fk, fv, want)
 		}
 	})
@@ -187,12 +201,12 @@ func makeKeyUniverse(L *LState) []LValue {
 	return keys
 }
 
-func runTableOp(tb *LTable, model *tableModel, universe []LValue, op byte, keyIdx int, valSeq int) {
+func runTableOpWithGen(t testing.TB, L *LState, tb *LTable, model *tableModel, universe []LValue, op byte, keyIdx int, valSeq int, genVal func(int) LValue) {
 	key := universe[keyIdx%len(universe)]
-	val := LNumber(valSeq)
+	val := genVal(valSeq)
 
 	switch op % 12 {
-	case 0, 1: // RawSet non-nil
+	case 0, 1: // RawSet
 		tb.RawSet(key, val)
 		model.set(key, val)
 	case 2: // RawSet nil (delete)
@@ -227,7 +241,9 @@ func runTableOp(tb *LTable, model *tableModel, universe []LValue, op byte, keyId
 	case 6: // Append
 		n := tb.Len()
 		tb.Append(val)
-		model.set(LNumber(n+1), val)
+		if val != LNil {
+			model.set(LNumber(n+1), val)
+		}
 	case 7: // Insert
 		n := tb.Len()
 		pos := 1
@@ -263,8 +279,9 @@ func runTableOp(tb *LTable, model *tableModel, universe []LValue, op byte, keyId
 				model.set(LNumber(n), LNil)
 			}
 		}
-		_ = got
-		_ = want
+		if t != nil && L != nil && !propValEqual(L, got, want) {
+			t.Fatalf("Remove(%d) returned %v, want %v", pos, got, want)
+		}
 	case 9: // Delete all string keys to exercise hash deletion transitions
 		for _, k := range universe {
 			if _, ok := k.(LString); ok {
@@ -281,19 +298,34 @@ func runTableOp(tb *LTable, model *tableModel, universe []LValue, op byte, keyId
 				}
 			}
 		}
-	case 11: // Populate dense 1..36 to exercise sparse->array migrations
+	case 11: // Populate dense 1..36 to exercise sparse->array migrations using phase generator
 		for i := 1; i <= 36; i++ {
-			v := LNumber(valSeq + i)
+			v := genVal(valSeq + i)
+			if v == LNil {
+				v = genVal(valSeq + i + 1)
+			}
 			tb.RawSetInt(i, v)
 			model.set(LNumber(i), v)
 		}
 	}
 }
 
+func runTableOp(tb *LTable, model *tableModel, universe []LValue, op byte, keyIdx int, valSeq int) {
+	runTableOpWithGen(nil, nil, tb, model, universe, op, keyIdx, valSeq, func(seq int) LValue {
+		return LNumber(seq)
+	})
+}
+
 // verifyPairsWithInLoopMutation executes a Lua pairs() loop that mutates existing
 // keys (updating values, deleting current keys, or tail-removing array elements)
 // and asserts zero duplicates and no missed surviving keys.
 func verifyPairsWithInLoopMutation(t testing.TB, L *LState, tb *LTable, model *tableModel, mode int, step string) {
+	verifyPairsWithInLoopMutationGen(t, L, tb, model, mode, step, func(seq int) LValue {
+		return LNumber(900000 + seq)
+	})
+}
+
+func verifyPairsWithInLoopMutationGen(t testing.TB, L *LState, tb *LTable, model *tableModel, mode int, step string, genVal func(int) LValue) {
 	t.Helper()
 
 	initial := make(map[tableModelKey]LValue, len(model.entries))
@@ -318,17 +350,23 @@ func verifyPairsWithInLoopMutation(t testing.TB, L *LState, tb *LTable, model *t
 			t.Fatalf("%s (mode=%d): pairs yielded already-deleted key %v", step, mode, k)
 		}
 		want := model.get(k)
-		if want == LNil || !ls.RawEqual(v, want) {
+		if want == LNil || !propValEqual(ls, v, want) {
 			t.Fatalf("%s (mode=%d): pairs yielded (%v, %v), want %v", step, mode, k, v, want)
 		}
 		seen[mk] = true
 
 		switch mode {
 		case 0:
-			// Update existing value in place (no new keys).
-			nv := LNumber(900000 + len(seen))
-			tb.RawSet(k, nv)
-			model.set(k, nv)
+			// Update existing value in place (no new keys) using phase value generator.
+			nv := genVal(len(seen))
+			if nv == LNil {
+				tb.RawSet(k, LNil)
+				model.set(k, LNil)
+				deleted[mk] = true
+			} else {
+				tb.RawSet(k, nv)
+				model.set(k, nv)
+			}
 		case 1:
 			// Delete current key during iteration.
 			tb.RawSet(k, LNil)
@@ -523,6 +561,188 @@ func TestPropertyTableModelAndIteration(t *testing.T) {
 			}
 		}
 		model.checkExact(t, L, tb, universe, fmt.Sprintf("shape maxArr=%d final", maxArr))
+		L.Close()
+	}
+}
+
+func TestPropertyTypedArrayStateMachine(t *testing.T) {
+	origMax := MaxArrayIndex
+	defer func() { MaxArrayIndex = origMax }()
+
+	for _, maxArr := range []int{origMax, 16, 4} {
+		MaxArrayIndex = maxArr
+		L := NewState()
+		universe := makeKeyUniverse(L)
+		extObj := &customExternalValue{id: 77}
+		tblObj := L.NewTable()
+		udObj := L.NewUserData()
+		fnObj := L.NewFunction(func(*LState) int { return 0 })
+
+		numGen := func(seq int) LValue {
+			switch seq % 8 {
+			case 0:
+				return LNumber(0)
+			case 1:
+				return LNumber(math.Copysign(0, -1))
+			case 2:
+				return LNumber(math.NaN())
+			case 3:
+				return LNumber(math.Inf(1))
+			case 4:
+				return LNumber(math.Inf(-1))
+			case 5:
+				return LNumber(-float64(seq) - 0.5)
+			default:
+				return LNumber(float64(seq) + 0.25)
+			}
+		}
+		boolGen := func(seq int) LValue {
+			if seq%2 == 0 {
+				return LTrue
+			}
+			return LFalse
+		}
+		mixedGen := func(seq int) LValue {
+			switch seq % 11 {
+			case 0:
+				return LNil
+			case 1:
+				return LTrue
+			case 2:
+				return LFalse
+			case 3:
+				return LNumber(0)
+			case 4:
+				return LNumber(math.Copysign(0, -1))
+			case 5:
+				return LNumber(math.NaN())
+			case 6:
+				return LNumber(math.Inf(1))
+			case 7:
+				return LString(fmt.Sprintf("s%d", seq))
+			case 8:
+				return tblObj
+			case 9:
+				return udObj
+			default:
+				if seq%2 == 0 {
+					return fnObj
+				}
+				return extObj
+			}
+		}
+
+		// 1. Num-dominant group: stays Num across 800 ops, then upgrades once to Any.
+		{
+			tb := L.CreateTable(0, 0)
+			model := newTableModel()
+			rng := rand.New(rand.NewSource(int64(20261229 + maxArr)))
+			transitions := 0
+			prevKind := tb.arrayKind
+			for i := 1; i <= 800; i++ {
+				runTableOpWithGen(t, L, tb, model, universe, byte(rng.Intn(12)), rng.Intn(len(universe)), i, numGen)
+				if tb.arrayKind != prevKind {
+					transitions++
+					prevKind = tb.arrayKind
+				}
+				if tb.arrayKind != arrKindEmpty && tb.arrayKind != arrKindNum {
+					t.Fatalf("Num group maxArr=%d step=%d unexpectedly became kind=%d", maxArr, i, tb.arrayKind)
+				}
+				if i%50 == 0 {
+					model.checkExact(t, L, tb, universe, fmt.Sprintf("num maxArr=%d step=%d", maxArr, i))
+				}
+				if i%200 == 0 {
+					verifyPairsWithInLoopMutationGen(t, L, tb, model, (i/200)%4, fmt.Sprintf("num maxArr=%d step=%d", maxArr, i), numGen)
+					model.checkExact(t, L, tb, universe, fmt.Sprintf("num maxArr=%d post-iter=%d", maxArr, i))
+				}
+			}
+			if transitions != 1 || tb.arrayKind != arrKindNum {
+				t.Fatalf("Num group maxArr=%d: expected 1 transition to Num, got transitions=%d kind=%d", maxArr, transitions, tb.arrayKind)
+			}
+			// Inject single heterogeneous write -> Any, then 600 mixed ops.
+			tb.RawSetInt(1, LString("upgrade_num"))
+			model.set(LNumber(1), LString("upgrade_num"))
+			if tb.arrayKind != arrKindAny {
+				t.Fatalf("Num group maxArr=%d: expected upgrade to Any, got %d", maxArr, tb.arrayKind)
+			}
+			for i := 801; i <= 1400; i++ {
+				runTableOpWithGen(t, L, tb, model, universe, byte(rng.Intn(12)), rng.Intn(len(universe)), i, mixedGen)
+				if tb.arrayKind != arrKindAny {
+					t.Fatalf("Num->Any group maxArr=%d step=%d downgraded to %d", maxArr, i, tb.arrayKind)
+				}
+				if i%50 == 0 {
+					model.checkExact(t, L, tb, universe, fmt.Sprintf("num-any maxArr=%d step=%d", maxArr, i))
+				}
+			}
+		}
+
+		// 2. Bool-dominant group: stays Bool across 800 ops (including case 11 and pairs mutation), then upgrades once.
+		{
+			tb := L.CreateTable(0, 0)
+			model := newTableModel()
+			rng := rand.New(rand.NewSource(int64(20261230 + maxArr)))
+			transitions := 0
+			prevKind := tb.arrayKind
+			for i := 1; i <= 800; i++ {
+				runTableOpWithGen(t, L, tb, model, universe, byte(rng.Intn(12)), rng.Intn(len(universe)), i, boolGen)
+				if tb.arrayKind != prevKind {
+					transitions++
+					prevKind = tb.arrayKind
+				}
+				if tb.arrayKind != arrKindEmpty && tb.arrayKind != arrKindBool {
+					t.Fatalf("Bool group maxArr=%d step=%d unexpectedly became kind=%d", maxArr, i, tb.arrayKind)
+				}
+				if i%50 == 0 {
+					model.checkExact(t, L, tb, universe, fmt.Sprintf("bool maxArr=%d step=%d", maxArr, i))
+				}
+				if i%200 == 0 {
+					verifyPairsWithInLoopMutationGen(t, L, tb, model, (i/200)%4, fmt.Sprintf("bool maxArr=%d step=%d", maxArr, i), boolGen)
+					model.checkExact(t, L, tb, universe, fmt.Sprintf("bool maxArr=%d post-iter=%d", maxArr, i))
+				}
+			}
+			if transitions != 1 || tb.arrayKind != arrKindBool {
+				t.Fatalf("Bool group maxArr=%d: expected 1 transition to Bool, got transitions=%d kind=%d", maxArr, transitions, tb.arrayKind)
+			}
+			tb.RawSetInt(1, LNumber(99))
+			model.set(LNumber(1), LNumber(99))
+			if tb.arrayKind != arrKindAny {
+				t.Fatalf("Bool group maxArr=%d: expected upgrade to Any, got %d", maxArr, tb.arrayKind)
+			}
+			for i := 801; i <= 1400; i++ {
+				runTableOpWithGen(t, L, tb, model, universe, byte(rng.Intn(12)), rng.Intn(len(universe)), i, mixedGen)
+				if tb.arrayKind != arrKindAny {
+					t.Fatalf("Bool->Any group maxArr=%d step=%d downgraded to %d", maxArr, i, tb.arrayKind)
+				}
+				if i%50 == 0 {
+					model.checkExact(t, L, tb, universe, fmt.Sprintf("bool-any maxArr=%d step=%d", maxArr, i))
+				}
+			}
+		}
+
+		// 3. Any-dominant group: initializes directly to Any and never transitions again.
+		{
+			tb := L.CreateTable(0, 0)
+			model := newTableModel()
+			tb.RawSetInt(1, extObj)
+			model.set(LNumber(1), extObj)
+			if tb.arrayKind != arrKindAny {
+				t.Fatalf("Any group maxArr=%d: expected initial Any, got %d", maxArr, tb.arrayKind)
+			}
+			rng := rand.New(rand.NewSource(int64(20261231 + maxArr)))
+			for i := 1; i <= 1000; i++ {
+				runTableOpWithGen(t, L, tb, model, universe, byte(rng.Intn(12)), rng.Intn(len(universe)), i, mixedGen)
+				if tb.arrayKind != arrKindAny {
+					t.Fatalf("Any group maxArr=%d step=%d changed kind to %d", maxArr, i, tb.arrayKind)
+				}
+				if i%50 == 0 {
+					model.checkExact(t, L, tb, universe, fmt.Sprintf("any maxArr=%d step=%d", maxArr, i))
+				}
+				if i%250 == 0 {
+					verifyPairsWithInLoopMutationGen(t, L, tb, model, (i/250)%4, fmt.Sprintf("any maxArr=%d step=%d", maxArr, i), mixedGen)
+					model.checkExact(t, L, tb, universe, fmt.Sprintf("any maxArr=%d post-iter=%d", maxArr, i))
+				}
+			}
+		}
 		L.Close()
 	}
 }

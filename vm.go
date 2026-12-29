@@ -1,6 +1,9 @@
 package lua
 
-import "math"
+import (
+	"math"
+	"unsafe"
+)
 
 const ctxCheckInterval = 128
 
@@ -136,23 +139,48 @@ func mainLoop(L *LState, baseSp int) {
 				tb := obj.table()
 				if key.isNumber() {
 					n := key.number()
-					idx := int(n) - 1
-					if LNumber(idx+1) == n && uint(idx) < uint(len(tb.array)) {
-						v := tb.array[idx]
-						if !v.isNil() || tb.Metatable == LNil {
-							regArr[lbase+A] = v
-							continue
+					k := int(n)
+					idx := k - 1
+					if uint(idx) < uint(tb.arrLen) && LNumber(k) == n {
+						if kind := tb.arrayKind; kind == arrKindNum {
+							bits := *(*uint64)(unsafe.Add(tb.arrData, uintptr(idx)*unsafe.Sizeof(uint64(0))))
+							if bits != tagNil {
+								setSlotBits(&regArr[lbase+A], bits)
+								continue
+							}
+							goto getTableNil
+						} else if kind == arrKindAny {
+							v := *(*tvalue)(unsafe.Add(tb.arrData, uintptr(idx)*tvalueSize))
+							if !v.isNil() {
+								regArr[lbase+A] = v
+								continue
+							}
+							goto getTableNil
+						} else {
+							b := *(*uint8)(unsafe.Add(tb.arrData, uintptr(idx)))
+							if b != 0 {
+								setSlotBits(&regArr[lbase+A], tagNil|uint64(b))
+								continue
+							}
+							goto getTableNil
 						}
-						goto getTableSlow
 					}
 				}
-				v := tb.rawGetV(key)
-				if !v.isNil() || tb.Metatable == LNil {
+				if v := tb.rawGetV(key); !v.isNil() {
 					regArr[lbase+A] = v
 					continue
 				}
+			getTableNil:
+				m, isM := tb.Metatable.(*LNilType)
+				nNil, isN := LNil.(*LNilType)
+				if (isN && isM && m == nNil) || (!isN && tb.Metatable == LNil) {
+					setSlotNil(&regArr[lbase+A])
+					continue
+				}
+				cf.Pc = pc
+				opGetTableMissingSlowV(L, lbase+A, tb, key)
+				goto reloadAfterOp
 			}
-		getTableSlow:
 			cf.Pc = pc
 			opGetTableSlowV(L, lbase+A, obj, key)
 			goto reloadAfterOp
@@ -226,13 +254,37 @@ func mainLoop(L *LState, baseSp int) {
 			}
 			if obj.isTable() {
 				tb := obj.table()
-				if tb.Metatable == LNil {
+				m, isM := tb.Metatable.(*LNilType)
+				nNil, isN := LNil.(*LNilType)
+				if (isN && isM && m == nNil) || (!isN && tb.Metatable == LNil) {
 					if key.isNumber() {
 						n := key.number()
-						idx := int(n) - 1
-						if LNumber(idx+1) == n && uint(idx) < uint(len(tb.array)) {
-							tb.array[idx] = val
-							continue
+						k := int(n)
+						if k > 0 && LNumber(k) == n {
+							idx := k - 1
+							if uint(idx) < uint(tb.arrLen) {
+								if kind := tb.arrayKind; kind == arrKindNum {
+									if val.ptr == nil && val.bits <= tagNil {
+										*(*uint64)(unsafe.Add(tb.arrData, uintptr(idx)*unsafe.Sizeof(uint64(0)))) = val.bits
+										continue
+									}
+								} else if kind == arrKindAny {
+									*(*tvalue)(unsafe.Add(tb.arrData, uintptr(idx)*tvalueSize)) = val
+									continue
+								} else {
+									if val.ptr == nil && val.bits >= tagNil && val.bits <= tagTrue {
+										*(*uint8)(unsafe.Add(tb.arrData, uintptr(idx))) = uint8(val.bits - tagNil)
+										continue
+									}
+								}
+								tb.setArrayExistingSlow(idx, val)
+								continue
+							}
+							if k < MaxArrayIndex {
+								cf.Pc = pc
+								tb.setArrayIntV(k, val)
+								continue
+							}
 						}
 					} else if key.isString() {
 						s := key.str()
@@ -1018,21 +1070,40 @@ func mainLoop(L *LState, baseSp int) {
 					if regArr[RA+1].isTable() && regArr[RA+2].isNumber() {
 						tb := regArr[RA+1].table()
 						nextIdx := int(regArr[RA+2].number()) + 1
-						if nextIdx >= 1 && nextIdx <= len(tb.array) {
-							if v := tb.array[nextIdx-1]; !v.isNil() {
-								setSlotNumber(&regArr[RA+2], LNumber(nextIdx))
-								setSlotNumber(&regArr[RA+3], LNumber(nextIdx))
-								if C >= 2 {
-									regArr[RA+4] = v
-									for j := 2; j < C; j++ {
-										setSlotNil(&regArr[RA+3+j])
-									}
+						idx := nextIdx - 1
+						if uint(idx) < uint(tb.arrLen) {
+							var v tvalue
+							if kind := tb.arrayKind; kind == arrKindNum {
+								bits := *(*uint64)(unsafe.Add(tb.arrData, uintptr(idx)*unsafe.Sizeof(uint64(0))))
+								if bits == tagNil {
+									pc++
+									continue
 								}
-								goto tforJump
+								v = tvalue{bits: bits}
+							} else if kind == arrKindAny {
+								v = *(*tvalue)(unsafe.Add(tb.arrData, uintptr(idx)*tvalueSize))
+								if v.isNil() {
+									pc++
+									continue
+								}
+							} else {
+								b := *(*uint8)(unsafe.Add(tb.arrData, uintptr(idx)))
+								if b == 0 {
+									pc++
+									continue
+								}
+								v = tvalue{bits: tagNil | uint64(b)}
 							}
-							pc++
-							continue
-						} else if tb.intHashCount == 0 && nextIdx > len(tb.array) {
+							setSlotNumber(&regArr[RA+2], LNumber(nextIdx))
+							setSlotNumber(&regArr[RA+3], LNumber(nextIdx))
+							if C >= 2 {
+								regArr[RA+4] = v
+								for j := 2; j < C; j++ {
+									setSlotNil(&regArr[RA+3+j])
+								}
+							}
+							goto tforJump
+						} else if tb.intHashCount == 0 && nextIdx > tb.arrLen {
 							pc++
 							continue
 						}
@@ -1085,21 +1156,49 @@ func mainLoop(L *LState, baseSp int) {
 								}
 							} else if ic.sec == iterSecArray {
 								if ctrl.isNumber() && ctrl.number() == LNumber(ic.idx) {
-									arr := tb.array
-									alen := len(arr)
-									for i := ic.idx; i < alen; i++ {
-										if v := arr[i]; !v.isNil() {
-											rk = valNumber(LNumber(i + 1))
-											rv = v
-											ic.idx = i + 1
-											goto emitPair
+									alen := tb.arrLen
+									if i := ic.idx; uint(i) < uint(alen) {
+										data := tb.arrData
+										if kind := tb.arrayKind; kind == arrKindNum {
+											for ; i < alen; i++ {
+												if bits := *(*uint64)(unsafe.Add(data, uintptr(i)*unsafe.Sizeof(uint64(0)))); bits != tagNil {
+													rk = valNumber(LNumber(i + 1))
+													rv = tvalue{bits: bits}
+													ic.idx = i + 1
+													goto emitPair
+												}
+											}
+										} else if kind == arrKindAny {
+											for ; i < alen; i++ {
+												if v := *(*tvalue)(unsafe.Add(data, uintptr(i)*tvalueSize)); !v.isNil() {
+													rk = valNumber(LNumber(i + 1))
+													rv = v
+													ic.idx = i + 1
+													goto emitPair
+												}
+											}
+										} else {
+											for ; i < alen; i++ {
+												if b := *(*uint8)(unsafe.Add(data, uintptr(i))); b != 0 {
+													rk = valNumber(LNumber(i + 1))
+													rv = tvalue{bits: tagNil | uint64(b)}
+													ic.idx = i + 1
+													goto emitPair
+												}
+											}
 										}
+										if tb.hashCount == 0 {
+											pc++
+											continue
+										}
+										arrayExhausted = true
+									} else if i >= alen {
+										if tb.hashCount == 0 {
+											pc++
+											continue
+										}
+										arrayExhausted = true
 									}
-									if tb.hashCount == 0 {
-										pc++
-										continue
-									}
-									arrayExhausted = true
 								}
 							}
 						}
@@ -1135,11 +1234,12 @@ func mainLoop(L *LState, baseSp int) {
 			A = int(inst>>18) & 0xff
 			B = int(inst & 0x1ff)
 			C = int(inst>>9) & 0x1ff
+			instPC := pc
 			if C == 0 {
 				C = int(code[pc])
 				pc++
 			}
-			opSetListSlowV(L.reg, regArr, proto, lbase, lbase+A, B, C)
+			opSetListSlowV(L, proto, lbase, lbase+A, B, C, instPC)
 
 		case OP_CLOSE:
 			closeIdx := lbase + int(inst>>18)&0xff
@@ -1312,17 +1412,45 @@ func mainLoop(L *LState, baseSp int) {
 			if obj.isTable() {
 				tb := obj.table()
 				idx := C - 1
-				if idx < len(tb.array) {
-					v := tb.array[idx]
-					if !v.isNil() || tb.Metatable == LNil {
-						regArr[lbase+A] = v
-						continue
+				if uint(idx) < uint(tb.arrLen) {
+					if kind := tb.arrayKind; kind == arrKindNum {
+						bits := *(*uint64)(unsafe.Add(tb.arrData, uintptr(idx)*unsafe.Sizeof(uint64(0))))
+						if bits != tagNil {
+							setSlotBits(&regArr[lbase+A], bits)
+							continue
+						}
+						goto getTableINil
+					} else if kind == arrKindAny {
+						v := *(*tvalue)(unsafe.Add(tb.arrData, uintptr(idx)*tvalueSize))
+						if !v.isNil() {
+							regArr[lbase+A] = v
+							continue
+						}
+						goto getTableINil
+					} else {
+						b := *(*uint8)(unsafe.Add(tb.arrData, uintptr(idx)))
+						if b != 0 {
+							setSlotBits(&regArr[lbase+A], tagNil|uint64(b))
+							continue
+						}
+						goto getTableINil
 					}
-				} else if tb.intHashCount == 0 && tb.Metatable == LNil {
+				} else if idx >= 0 && tb.intHashCount == 0 {
+					goto getTableINil
+				}
+				goto getTableISlow
+			getTableINil:
+				m, isM := tb.Metatable.(*LNilType)
+				nNil, isN := LNil.(*LNilType)
+				if (isN && isM && m == nNil) || (!isN && tb.Metatable == LNil) {
 					setSlotNil(&regArr[lbase+A])
 					continue
 				}
+				cf.Pc = pc
+				opGetTableMissingSlowV(L, lbase+A, tb, valNumber(LNumber(C)))
+				goto reloadAfterOp
 			}
+		getTableISlow:
 			cf.Pc = pc
 			opGetTableSlowV(L, lbase+A, obj, valNumber(LNumber(C)))
 			goto reloadAfterOp
@@ -1340,10 +1468,26 @@ func mainLoop(L *LState, baseSp int) {
 			}
 			if obj.isTable() {
 				tb := obj.table()
-				if tb.Metatable == LNil {
+				m, isM := tb.Metatable.(*LNilType)
+				nNil, isN := LNil.(*LNilType)
+				if (isN && isM && m == nNil) || (!isN && tb.Metatable == LNil) {
 					idx := B - 1
-					if idx < len(tb.array) {
-						tb.array[idx] = val
+					if uint(idx) < uint(tb.arrLen) {
+						if kind := tb.arrayKind; kind == arrKindNum {
+							if val.ptr == nil && val.bits <= tagNil {
+								*(*uint64)(unsafe.Add(tb.arrData, uintptr(idx)*unsafe.Sizeof(uint64(0)))) = val.bits
+								continue
+							}
+						} else if kind == arrKindAny {
+							*(*tvalue)(unsafe.Add(tb.arrData, uintptr(idx)*tvalueSize)) = val
+							continue
+						} else {
+							if val.ptr == nil && val.bits >= tagNil && val.bits <= tagTrue {
+								*(*uint8)(unsafe.Add(tb.arrData, uintptr(idx))) = uint8(val.bits - tagNil)
+								continue
+							}
+						}
+						tb.setArrayExistingSlow(idx, val)
 						continue
 					}
 					tb.rawSetIntV(B, val)

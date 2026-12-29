@@ -186,15 +186,15 @@ func (fp *FunctionProto) initConstCacheLocked(intern *shapeInterner) {
 		nc := make([]LNumber, n)
 		kv := make([]tvalue, n)
 		for i, clv := range fp.Constants {
+			kv[i] = valFromLValue(clv)
 			switch v := clv.(type) {
 			case LString:
 				s := string(v)
 				sc[i] = s
 				sh[i] = hashString(s)
 			case LNumber:
-				nc[i] = v
+				nc[i] = kv[i].number()
 			}
-			kv[i] = valFromLValue(clv)
 		}
 		fp.stringConstants = sc
 		fp.strConstHashes = sh

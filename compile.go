@@ -1649,17 +1649,18 @@ func compileFunctionExpr(context *funcContext, funcexpr *ast.FunctionExpr, ec *e
 		sv := ""
 		var h uint32
 		var nv LNumber
+		kv := valFromLValue(clv)
 		switch v := clv.(type) {
 		case LString:
 			sv = string(v)
 			h = hashString(sv)
 		case LNumber:
-			nv = v
+			nv = kv.number()
 		}
 		context.Proto.stringConstants = append(context.Proto.stringConstants, sv)
 		context.Proto.strConstHashes = append(context.Proto.strConstHashes, h)
 		context.Proto.numConstants = append(context.Proto.numConstants, nv)
-		context.Proto.kvals = append(context.Proto.kvals, valFromLValue(clv))
+		context.Proto.kvals = append(context.Proto.kvals, kv)
 	}
 	context.Proto.initRecordSpecs(context.shapeIntern)
 	patchCode(context)
@@ -2045,6 +2046,9 @@ func compileTableExpr(context *funcContext, reg int, ex *ast.TableExpr, ec *expc
 	for i, field := range ex.Fields {
 		islast := i == len(ex.Fields)-1
 		if field.Key == nil {
+			if FieldsPerFlush <= 0 {
+				raiseCompileError(context, sline(ex), "FieldsPerFlush must be positive")
+			}
 			if islast && isVarArgReturnExpr(field.Value) {
 				reg += compileExpr(context, reg, field.Value, ecnone(-2))
 				lastvararg = true
@@ -2067,7 +2071,7 @@ func compileTableExpr(context *funcContext, reg int, ex *ast.TableExpr, ec *expc
 			code.AddABC(opcode, tablereg, b, c, sline(ex))
 			reg = regorg
 		}
-		if pending == FieldsPerFlush || (islast && pending > 0) || lastvararg {
+		if (pending > 0 && (pending == FieldsPerFlush || islast)) || lastvararg {
 			reg = regbase
 			b := pending
 			var c int

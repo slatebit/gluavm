@@ -1052,6 +1052,9 @@ func (ls *LState) initVarArgFrame(cf *callFrame) {
 		ls.reg.SetTop(cf.LocalBase + nargs + np + 1)
 		if (proto.IsVarArg & VarArgNeedsArg) != 0 {
 			argtb := ls.newTable(nvarargs, 0)
+			if nvarargs > 0 {
+				argtb.flags |= tableFlagExplicitArrayCap
+			}
 			for i := 0; i < nvarargs; i++ {
 				argtb.rawSetIntV(i+1, ls.reg.array[cf.LocalBase+np+i])
 			}
@@ -1202,8 +1205,43 @@ func (ls *LState) getFieldV(obj tvalue, key tvalue) tvalue {
 		if istable {
 			tb := curobj.table()
 			ret := tb.rawGetV(key)
-			if !ret.isNil() || tb.Metatable == LNil {
+			if !ret.isNil() || isStandardNoMeta(tb.Metatable) {
 				return ret
+			}
+		}
+		metaindex := ls.metaOp1FastV(curobj, mmIndex, "__index", mmHashIndex)
+		if metaindex.isNil() {
+			if !istable {
+				ls.RaiseError("attempt to index a non-table object(%v) with key '%s'", curobj.Type().String(), key.String())
+			}
+			return valNil
+		}
+		if metaindex.isFunction() {
+			ls.reg.PushV(metaindex)
+			ls.reg.PushV(curobj)
+			ls.reg.PushV(key)
+			ls.Call(2, 1)
+			return ls.reg.PopV()
+		}
+		curobj = metaindex
+	}
+	ls.RaiseError("too many recursions in gettable")
+	return valNil
+}
+
+// getFieldMissingV resolves __index for a table whose own lookup for key is already known to be nil.
+func (ls *LState) getFieldMissingV(obj tvalue, key tvalue) tvalue {
+	curobj := obj
+	for i := 0; i < MaxTableGetLoop; i++ {
+		istable := true
+		if i > 0 {
+			istable = curobj.isTable()
+			if istable {
+				tb := curobj.table()
+				ret := tb.rawGetV(key)
+				if !ret.isNil() || isStandardNoMeta(tb.Metatable) {
+					return ret
+				}
 			}
 		}
 		metaindex := ls.metaOp1FastV(curobj, mmIndex, "__index", mmHashIndex)
@@ -1233,7 +1271,7 @@ func (ls *LState) getFieldStringHashV(obj tvalue, key string, hash uint32) tvalu
 		if istable {
 			tb := curobj.table()
 			ret := tb.rawGetStringHashV(key, hash)
-			if !ret.isNil() || tb.Metatable == LNil {
+			if !ret.isNil() || isStandardNoMeta(tb.Metatable) {
 				return ret
 			}
 		}
@@ -1263,7 +1301,7 @@ func (ls *LState) setFieldV(obj tvalue, key tvalue, value tvalue) {
 		istable := curobj.isTable()
 		if istable {
 			tb := curobj.table()
-			if tb.Metatable == LNil || !tb.rawGetV(key).isNil() {
+			if isStandardNoMeta(tb.Metatable) || !tb.rawGetV(key).isNil() {
 				if key.isNil() {
 					ls.RaiseError("table index is nil")
 				} else if key.isNumber() && math.IsNaN(float64(key.number())) {
@@ -1305,7 +1343,7 @@ func (ls *LState) setFieldStringHashV(obj tvalue, key string, hash uint32, value
 		istable := curobj.isTable()
 		if istable {
 			tb := curobj.table()
-			if tb.Metatable == LNil || !tb.rawGetStringHashV(key, hash).isNil() {
+			if isStandardNoMeta(tb.Metatable) || !tb.rawGetStringHashV(key, hash).isNil() {
 				tb.rawSetStringHashV(key, hash, value)
 				return
 			}
@@ -1637,7 +1675,11 @@ func (ls *LState) NewTable() *LTable {
 }
 
 func (ls *LState) CreateTable(acap, hcap int) *LTable {
-	return ls.newTable(acap, hcap)
+	tb := ls.newTable(acap, hcap)
+	if acap > 0 {
+		tb.flags |= tableFlagExplicitArrayCap
+	}
+	return tb
 }
 
 // NewThread returns a new LState that shares with the original state all global objects.

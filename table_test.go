@@ -6,10 +6,10 @@ import (
 
 func TestTableNewLTable(t *testing.T) {
 	tbl := newLTable(-1, -2)
-	errorIfNotEqual(t, 0, cap(tbl.array))
+	errorIfNotEqual(t, 0, tbl.arrayCap())
 
 	tbl = newLTable(10, 9)
-	errorIfNotEqual(t, 10, cap(tbl.array))
+	errorIfNotEqual(t, 10, tbl.arrayCap())
 }
 
 func TestTableLen(t *testing.T) {
@@ -233,8 +233,8 @@ func TestTableForEach(t *testing.T) {
 func TestTableSparseIntKeys(t *testing.T) {
 	tbl := newLTable(0, 0)
 	tbl.RawSetInt(1000000, LString("big"))
-	if len(tbl.array) > 64 {
-		t.Fatalf("sparse int key expanded array to %d", len(tbl.array))
+	if tbl.arrayLen() > 64 {
+		t.Fatalf("sparse int key expanded array to %d", tbl.arrayLen())
 	}
 	errorIfNotEqual(t, LString("big"), tbl.RawGetInt(1000000))
 	errorIfNotEqual(t, LString("big"), tbl.RawGet(LNumber(1000000)))

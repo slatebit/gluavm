@@ -891,9 +891,9 @@ func TestTableMaxArrayIndexAndUnifiedStorage(t *testing.T) {
 				t.Fatalf("Remove(-1) at step %d = %v, want %d", i, got, i)
 			}
 		}
-		if len(tb.array) != 0 {
+		if tb.arrayLen() != 0 {
 			L.Close()
-			t.Fatalf("expected len(tb.array) == 0 after popping all elements, got %d", len(tb.array))
+			t.Fatalf("expected tb.arrayLen() == 0 after popping all elements, got %d", tb.arrayLen())
 		}
 		if nk, nv := tb.Next(LNil); nk != LNil || nv != LNil {
 			L.Close()

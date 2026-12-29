@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unsafe"
 )
 
 //go:noinline
@@ -943,7 +944,12 @@ func opSetGlobalMissV(L *LState, proto *FunctionProto, pc, Bx int, env *LTable, 
 
 //go:noinline
 func opNewTableV(L *LState, dst, B, C int) {
-	L.reg.array[dst] = valTable(L.newTable(fb2Int(B), fb2Int(C)))
+	acap := fb2Int(B)
+	tb := L.newTable(acap, fb2Int(C))
+	if acap > 0 {
+		tb.flags |= tableFlagExplicitArrayCap
+	}
+	L.reg.array[dst] = valTable(tb)
 }
 
 //go:noinline
@@ -980,6 +986,14 @@ func opGetTableSlowV(L *LState, dst int, obj, key tvalue) ([]tvalue, *callFrame)
 }
 
 //go:noinline
+func opGetTableMissingSlowV(L *LState, dst int, tb *LTable, key tvalue) ([]tvalue, *callFrame) {
+	v := L.getFieldMissingV(valTable(tb), key)
+	arr := L.reg.array
+	arr[dst] = v
+	return arr, L.currentFrame
+}
+
+//go:noinline
 func opSetFieldSlowV(L *LState, obj, key, val tvalue) ([]tvalue, *callFrame) {
 	L.setFieldV(obj, key, val)
 	return L.reg.array, L.currentFrame
@@ -989,7 +1003,7 @@ func opSetFieldSlowV(L *LState, obj, key, val tvalue) ([]tvalue, *callFrame) {
 func opSetTableSlowV(L *LState, obj, key, val tvalue) ([]tvalue, *callFrame) {
 	if obj.isTable() {
 		tb := obj.table()
-		if tb.Metatable == LNil {
+		if isStandardNoMeta(tb.Metatable) {
 			if key.isNumber() {
 				n := key.number()
 				if math.IsNaN(float64(n)) {
@@ -1074,7 +1088,7 @@ func opSetTableKSSlowV(L *LState, proto *FunctionProto, lbase int, obj tvalue, B
 	}
 	if obj.isTable() {
 		tb := obj.table()
-		if tb.Metatable == LNil {
+		if isStandardNoMeta(tb.Metatable) {
 			tb.rawSetStringHashV(key, h, val)
 			return L.reg.array, L.currentFrame
 		}
@@ -1169,15 +1183,15 @@ func opUnmStoreSlowV(L *LState, dst int, unaryv tvalue) ([]tvalue, *callFrame) {
 func opLenStoreSlowV(L *LState, dst int, lv tvalue, pc int) ([]tvalue, *callFrame) {
 	if lv.isTable() {
 		tb := lv.table()
-		noMeta := tb.Metatable == LNil
+		noMeta := isStandardNoMeta(tb.Metatable)
 		if !noMeta {
 			if mt, ok := tb.Metatable.(*LTable); ok && mt != nil && (mt.nomm&mmLen) != 0 {
 				noMeta = true
 			}
 		}
 		if noMeta {
-			n := len(tb.array)
-			if n > 0 && tb.array[n-1].isNil() {
+			n := tb.arrLen
+			if n > 0 && tb.arrayLastIsNil() {
 				setSlotNumber(&L.reg.array[dst], LNumber(tb.lenArraySparse()))
 				return L.reg.array, L.currentFrame
 			}
@@ -1298,17 +1312,7 @@ func opTForLoopCallSlowV(L *LState, proto *FunctionProto, lbase, RA, C int) (boo
 	return false, regArr, cf
 }
 
-//go:noinline
-func opSetListSlowV(reg *registry, regArr []tvalue, proto *FunctionProto, lbase, RA, B, C int) {
-	offset := (C - 1) * FieldsPerFlush
-	table := regArr[RA].table()
-	nelem := B
-	if B == 0 {
-		nelem = reg.top - RA - 1
-	}
-	for i := 1; i <= nelem; i++ {
-		table.rawSetIntV(offset+i, regArr[RA+i])
-	}
+func clearSetListTop(reg *registry, regArr []tvalue, B, lbase int, proto *FunctionProto) {
 	if B == 0 {
 		frameTop := lbase + int(proto.NumUsedRegisters)
 		if reg.top > frameTop {
@@ -1318,6 +1322,179 @@ func opSetListSlowV(reg *registry, regArr []tvalue, proto *FunctionProto, lbase,
 		}
 		reg.top = frameTop
 	}
+}
+
+func commitSetListArrLen(table *LTable, newLen int) {
+	table.arrLen = newLen
+	if newLen >= table.removedHigh {
+		table.removedHigh = 0
+	}
+}
+
+func writeSetListFallback(table *LTable, offset int, src []tvalue) {
+	for i, v := range src {
+		table.rawSetIntV(offset+i+1, v)
+	}
+}
+
+//go:noinline
+func opSetListSlowV(L *LState, proto *FunctionProto, lbase, RA, B, C, instPC int) {
+	reg := L.reg
+	regArr := reg.array
+	nelem := B
+	if B == 0 {
+		nelem = reg.top - RA - 1
+	}
+	if nelem <= 0 {
+		clearSetListTop(reg, regArr, B, lbase, proto)
+		return
+	}
+	obj := regArr[RA]
+	if !obj.isTable() {
+		clearSetListTop(reg, regArr, B, lbase, proto)
+		if cf := L.currentFrame; cf != nil {
+			cf.Pc = instPC
+		}
+		L.RaiseError("attempt to index a %s value", safeRawTypeName(obj))
+		return
+	}
+	if FieldsPerFlush <= 0 || C <= 0 || C-1 > math.MaxInt/FieldsPerFlush {
+		clearSetListTop(reg, regArr, B, lbase, proto)
+		if cf := L.currentFrame; cf != nil {
+			cf.Pc = instPC
+		}
+		L.RaiseError("table constructor index overflow")
+		return
+	}
+	offset := (C - 1) * FieldsPerFlush
+	if nelem > math.MaxInt-offset {
+		clearSetListTop(reg, regArr, B, lbase, proto)
+		if cf := L.currentFrame; cf != nil {
+			cf.Pc = instPC
+		}
+		L.RaiseError("table constructor index overflow")
+		return
+	}
+	table := obj.table()
+	src := regArr[RA+1 : RA+1+nelem]
+	canTrim := offset >= table.arrLen && table.intHashCount == 0
+	if !canTrim {
+		writeSetListFallback(table, offset, src)
+		clearSetListTop(reg, regArr, B, lbase, proto)
+		return
+	}
+
+	effLen := nelem
+	for effLen > 0 && src[effLen-1].isNil() {
+		effLen--
+	}
+	canRange := MaxArrayIndex > 1 && offset < MaxArrayIndex-1 && effLen <= MaxArrayIndex-1-offset
+	switch {
+	case effLen == 0:
+		// All-nil batch in pure append region: keep table unallocated.
+	case canRange && offset == 0 && table.arrayKind == arrKindEmpty:
+		limit := defaultArrayCap
+		if table.arrCap > limit {
+			limit = table.arrCap
+		}
+		inLimit := effLen <= limit
+		// Classify batch using raw tvalue tags (never v.Type()).
+		hasNil := false
+		kind := arrKindEmpty
+		for i := 0; i < effLen; i++ {
+			vk := arrayValueKind(src[i])
+			if vk == arrKindEmpty {
+				hasNil = true
+				if !inLimit {
+					break
+				}
+				continue
+			}
+			if kind == arrKindEmpty {
+				kind = vk
+				if vk == arrKindAny && inLimit {
+					break
+				}
+			} else if kind != vk {
+				kind = arrKindAny
+				if inLimit {
+					break
+				}
+			}
+		}
+		if inLimit || !hasNil {
+			newCap := table.initialArrayCap(effLen)
+			switch kind {
+			case arrKindNum:
+				dst := make([]uint64, newCap)
+				for i := 0; i < effLen; i++ {
+					dst[i] = src[i].bits
+				}
+				table.arrData = unsafe.Pointer(unsafe.SliceData(dst))
+			case arrKindBool:
+				dst := make([]uint8, newCap)
+				for i := 0; i < effLen; i++ {
+					dst[i] = uint8(src[i].bits - tagNil)
+				}
+				table.arrData = unsafe.Pointer(unsafe.SliceData(dst))
+			case arrKindAny:
+				dst := make([]tvalue, newCap)
+				copy(dst, src[:effLen])
+				table.arrData = unsafe.Pointer(unsafe.SliceData(dst))
+			}
+			table.arrCap = newCap
+			table.arrayKind = kind
+			commitSetListArrLen(table, effLen)
+		} else {
+			writeSetListFallback(table, 0, src[:effLen])
+		}
+	case canRange && offset > 0 && table.arrayKind != arrKindEmpty && offset == table.arrLen &&
+		offset <= table.arrCap && effLen <= table.arrCap-offset:
+		newLen := offset + effLen
+		switch table.arrayKind {
+		case arrKindAny:
+			dst := unsafe.Slice((*tvalue)(table.arrData), table.arrCap)[offset:newLen]
+			copy(dst, src[:effLen])
+			commitSetListArrLen(table, newLen)
+		case arrKindNum:
+			compat := true
+			for i := 0; i < effLen; i++ {
+				if v := src[i]; v.ptr != nil || v.bits > tagNil {
+					compat = false
+					break
+				}
+			}
+			if compat {
+				dst := unsafe.Slice((*uint64)(table.arrData), table.arrCap)[offset:newLen]
+				for i := 0; i < effLen; i++ {
+					dst[i] = src[i].bits
+				}
+				commitSetListArrLen(table, newLen)
+			} else {
+				writeSetListFallback(table, offset, src[:effLen])
+			}
+		case arrKindBool:
+			compat := true
+			for i := 0; i < effLen; i++ {
+				if v := src[i]; v.ptr != nil || v.bits < tagNil || v.bits > tagTrue {
+					compat = false
+					break
+				}
+			}
+			if compat {
+				dst := unsafe.Slice((*uint8)(table.arrData), table.arrCap)[offset:newLen]
+				for i := 0; i < effLen; i++ {
+					dst[i] = uint8(src[i].bits - tagNil)
+				}
+				commitSetListArrLen(table, newLen)
+			} else {
+				writeSetListFallback(table, offset, src[:effLen])
+			}
+		}
+	default:
+		writeSetListFallback(table, offset, src[:effLen])
+	}
+	clearSetListTop(reg, regArr, B, lbase, proto)
 }
 
 //go:noinline

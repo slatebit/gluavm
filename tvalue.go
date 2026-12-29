@@ -138,6 +138,53 @@ func setSlotNumber(slot *tvalue, n LNumber) {
 	}
 }
 
+func setSlotBits(slot *tvalue, bits uint64) {
+	slot.bits = bits
+	if slot.ptr != nil {
+		slot.ptr = nil
+	}
+}
+
+const tvalueSize = unsafe.Sizeof(tvalue{})
+
+// arrayValueKind classifies a tvalue strictly by raw pointer/bit tags without
+// calling v.Type(). Returns arrKindEmpty for nil; all pointer-bearing values
+// (including external LValues) unconditionally classify as arrKindAny.
+func arrayValueKind(v tvalue) uint8 {
+	if v.ptr != nil {
+		return arrKindAny
+	}
+	if v.bits < tagNil {
+		return arrKindNum
+	}
+	if v.bits == tagFalse || v.bits == tagTrue {
+		return arrKindBool
+	}
+	return arrKindEmpty
+}
+
+// safeRawTypeName returns a type name strictly from raw tvalue tags without
+// invoking external LValue.Type() (preventing re-entrancy on error paths).
+func safeRawTypeName(v tvalue) string {
+	if v.ptr != nil {
+		k := v.bits >> tagShift
+		if k <= uint64(LTChannel) {
+			return lValueNames[k]
+		}
+		return "external"
+	}
+	if v.bits < tagNil {
+		return lValueNames[LTNumber]
+	}
+	if v.bits == tagNil {
+		return lValueNames[LTNil]
+	}
+	if v.bits <= tagTrue {
+		return lValueNames[LTBool]
+	}
+	return lValueNames[LTNil]
+}
+
 func setSlotNil(slot *tvalue) {
 	if slot.ptr != nil {
 		slot.ptr = nil

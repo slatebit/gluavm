@@ -1,6 +1,7 @@
 package lua
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -517,12 +518,63 @@ func (fp *FunctionProto) validateRecordInitsCode() {
 	for pc := 0; pc < nCode; pc++ {
 		inst := code[pc]
 		switch opGetOpCode(inst) {
+		case OP_GETTABLEI:
+			a := opGetArgA(inst)
+			b := opGetArgB(inst)
+			c := opGetArgC(inst)
+			if a >= numRegs || b >= numRegs {
+				panic("OP_GETTABLEI register out of range")
+			}
+			if c < 1 || c > 255 {
+				panic("OP_GETTABLEI immediate index out of range")
+			}
+		case OP_SETTABLEI:
+			a := opGetArgA(inst)
+			b := opGetArgB(inst)
+			c := opGetArgC(inst)
+			if a >= numRegs {
+				panic("OP_SETTABLEI table register out of range")
+			}
+			if b < 1 || b > 255 {
+				panic("OP_SETTABLEI immediate index out of range")
+			}
+			if opIsK(c) {
+				if opIndexK(c) >= numK {
+					panic("OP_SETTABLEI constant index out of range")
+				}
+			} else if c >= numRegs {
+				panic("OP_SETTABLEI value register out of range")
+			}
 		case OP_SETLIST:
-			if opGetArgC(inst) == 0 {
+			a := opGetArgA(inst)
+			b := opGetArgB(inst)
+			c := opGetArgC(inst)
+			if a >= numRegs {
+				panic("OP_SETLIST table register out of range")
+			}
+			if b > 0 && a+b >= numRegs {
+				panic("OP_SETLIST source registers out of range")
+			}
+			var batch uint64
+			if c == 0 {
 				if pc+1 >= nCode {
 					panic("truncated OP_SETLIST extended word")
 				}
+				ext := code[pc+1]
+				if ext == 0 {
+					panic("OP_SETLIST extended batch index must be positive")
+				}
+				batch = uint64(ext)
 				pc++
+			} else {
+				batch = uint64(c)
+			}
+			if FieldsPerFlush <= 0 || batch > uint64(math.MaxInt) || batch-1 > uint64(math.MaxInt/FieldsPerFlush) {
+				panic("OP_SETLIST batch offset overflow")
+			}
+			offset := int(batch-1) * FieldsPerFlush
+			if b > 0 && b > math.MaxInt-offset {
+				panic("OP_SETLIST element index overflow")
 			}
 		case OP_CLOSURE:
 			bx := opGetArgBx(inst)

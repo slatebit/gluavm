@@ -110,15 +110,49 @@ func (ts tableSparseSorter) Len() int {
 }
 
 func (ts tableSparseSorter) Swap(i, j int) {
-	vi := ts.Tbl.rawGetIntV(i + 1)
-	vj := ts.Tbl.rawGetIntV(j + 1)
-	ts.Tbl.rawSetIntV(i+1, vj)
-	ts.Tbl.rawSetIntV(j+1, vi)
+	tb := ts.Tbl
+	if alen := tb.arrLen; uint(i) < uint(alen) && uint(j) < uint(alen) {
+		switch tb.arrayKind {
+		case arrKindNum:
+			s := unsafe.Slice((*uint64)(tb.arrData), alen)
+			s[i], s[j] = s[j], s[i]
+		case arrKindAny:
+			s := unsafe.Slice((*tvalue)(tb.arrData), alen)
+			s[i], s[j] = s[j], s[i]
+		case arrKindBool:
+			s := unsafe.Slice((*uint8)(tb.arrData), alen)
+			s[i], s[j] = s[j], s[i]
+		}
+		return
+	}
+	vi := tb.rawGetIntV(i + 1)
+	vj := tb.rawGetIntV(j + 1)
+	tb.rawSetIntV(i+1, vj)
+	tb.rawSetIntV(j+1, vi)
 }
 
 func (ts tableSparseSorter) Less(i, j int) bool {
-	vi := ts.Tbl.rawGetIntV(i + 1)
-	vj := ts.Tbl.rawGetIntV(j + 1)
+	tb := ts.Tbl
+	var vi, vj tvalue
+	if alen := tb.arrLen; uint(i) < uint(alen) && uint(j) < uint(alen) {
+		switch tb.arrayKind {
+		case arrKindNum:
+			s := unsafe.Slice((*uint64)(tb.arrData), alen)
+			vi = tvalue{bits: s[i]}
+			vj = tvalue{bits: s[j]}
+		case arrKindAny:
+			s := unsafe.Slice((*tvalue)(tb.arrData), alen)
+			vi = s[i]
+			vj = s[j]
+		case arrKindBool:
+			s := unsafe.Slice((*uint8)(tb.arrData), alen)
+			vi = tvalue{bits: tagNil | uint64(s[i])}
+			vj = tvalue{bits: tagNil | uint64(s[j])}
+		}
+	} else {
+		vi = tb.rawGetIntV(i + 1)
+		vj = tb.rawGetIntV(j + 1)
+	}
 	if ts.Fn != nil {
 		ts.L.reg.PushV(valFunction(ts.Fn))
 		ts.L.reg.PushV(vi)
@@ -142,17 +176,273 @@ func newLTableWithID(acap int, hcap int, id uint64) *LTable {
 	}
 	tb := &LTable{
 		Metatable: LNil,
+		arrCap:    acap,
 		ver:       1,
 		icID:      id,
 		nomm:      0xff,
-	}
-	if acap != 0 {
-		tb.array = make([]tvalue, 0, acap)
 	}
 	if hcap != 0 {
 		tb.initNodes(nextPow2ForLoad(hcap))
 	}
 	return tb
+}
+
+func (tb *LTable) arrayLen() int { return tb.arrLen }
+func (tb *LTable) arrayCap() int { return tb.arrCap }
+
+// arrayGetAt reads array slot idx. Caller must ensure uint(idx) < uint(tb.arrLen).
+func (tb *LTable) arrayGetAt(idx int) tvalue {
+	switch tb.arrayKind {
+	case arrKindNum:
+		return tvalue{bits: *(*uint64)(unsafe.Add(tb.arrData, uintptr(idx)*unsafe.Sizeof(uint64(0))))}
+	case arrKindAny:
+		return *(*tvalue)(unsafe.Add(tb.arrData, uintptr(idx)*tvalueSize))
+	default: // arrKindBool
+		return tvalue{bits: tagNil | uint64(*(*uint8)(unsafe.Add(tb.arrData, uintptr(idx))))}
+	}
+}
+
+// arrayIsNilAt reports whether array slot idx holds nil. Caller must ensure uint(idx) < uint(tb.arrLen).
+func (tb *LTable) arrayIsNilAt(idx int) bool {
+	switch tb.arrayKind {
+	case arrKindNum:
+		return *(*uint64)(unsafe.Add(tb.arrData, uintptr(idx)*unsafe.Sizeof(uint64(0)))) == tagNil
+	case arrKindAny:
+		return (*(*tvalue)(unsafe.Add(tb.arrData, uintptr(idx)*tvalueSize))).isNil()
+	default: // arrKindBool
+		return *(*uint8)(unsafe.Add(tb.arrData, uintptr(idx))) == 0
+	}
+}
+
+func (tb *LTable) arrayLastIsNil() bool {
+	return tb.arrayIsNilAt(tb.arrLen - 1)
+}
+
+// arrayWriteRaw stores a type-compatible value into materialized slot idx (uint(idx) < uint(tb.arrCap)).
+func (tb *LTable) arrayWriteRaw(idx int, value tvalue) {
+	switch tb.arrayKind {
+	case arrKindNum:
+		*(*uint64)(unsafe.Add(tb.arrData, uintptr(idx)*unsafe.Sizeof(uint64(0)))) = value.bits
+	case arrKindAny:
+		*(*tvalue)(unsafe.Add(tb.arrData, uintptr(idx)*tvalueSize)) = value
+	default: // arrKindBool
+		*(*uint8)(unsafe.Add(tb.arrData, uintptr(idx))) = uint8(value.bits - tagNil)
+	}
+}
+
+// arrayWriteHole writes a nil hole into materialized slot idx (uint(idx) < uint(tb.arrCap)).
+func (tb *LTable) arrayWriteHole(idx int) {
+	switch tb.arrayKind {
+	case arrKindNum:
+		*(*uint64)(unsafe.Add(tb.arrData, uintptr(idx)*unsafe.Sizeof(uint64(0)))) = tagNil
+	case arrKindAny:
+		*(*tvalue)(unsafe.Add(tb.arrData, uintptr(idx)*tvalueSize)) = valNil
+	default: // arrKindBool
+		*(*uint8)(unsafe.Add(tb.arrData, uintptr(idx))) = 0
+	}
+}
+
+func arrayValCompatible(kind uint8, value tvalue) bool {
+	switch kind {
+	case arrKindNum:
+		return value.ptr == nil && value.bits <= tagNil
+	case arrKindBool:
+		return value.ptr == nil && value.bits >= tagNil && value.bits <= tagTrue
+	case arrKindAny:
+		return true
+	default:
+		return false
+	}
+}
+
+func (tb *LTable) initialArrayCap(minLen int) int {
+	newCap := tb.arrCap
+	if newCap == 0 {
+		newCap = defaultArrayCap
+	}
+	if minLen > newCap {
+		newCap = minLen
+		tb.flags &^= tableFlagExplicitArrayCap
+	}
+	maxCap := minLen
+	if MaxArrayIndex > 1 {
+		if limit := MaxArrayIndex - 1; limit > maxCap {
+			maxCap = limit
+		}
+	}
+	if newCap > maxCap {
+		newCap = maxCap
+	}
+	return newCap
+}
+
+// ensureArrayStorage allocates, grows, or upgrades the array backing storage in a single
+// allocation/copy pass. targetKind must be a concrete storage kind (Num, Bool, or Any).
+// Existing elements in [0, tb.arrLen) are never truncated even if MaxArrayIndex was lowered.
+//
+//go:noinline
+func (tb *LTable) ensureArrayStorage(minLen int, targetKind uint8) {
+	if targetKind != arrKindNum && targetKind != arrKindBool && targetKind != arrKindAny {
+		panic("invalid array storage kind")
+	}
+	oldKind := tb.arrayKind
+	finalKind := oldKind
+	if oldKind == arrKindEmpty {
+		finalKind = targetKind
+	} else if oldKind != targetKind {
+		finalKind = arrKindAny
+	}
+
+	alen := tb.arrLen
+	needLen := alen
+	if minLen > needLen {
+		needLen = minLen
+	}
+	if oldKind != arrKindEmpty && finalKind == oldKind && needLen <= tb.arrCap {
+		return
+	}
+
+	// Physical cap ceiling: respect MaxArrayIndex-1 when MaxArrayIndex > 1, never truncate needLen,
+	// and never open up to math.MaxInt when MaxArrayIndex <= 1.
+	maxCap := needLen
+	if MaxArrayIndex > 1 {
+		if limit := MaxArrayIndex - 1; limit > maxCap {
+			maxCap = limit
+		}
+	}
+	growDouble := func(base int) int {
+		if base >= maxCap || base > maxCap-base {
+			return maxCap
+		}
+		return base * 2
+	}
+
+	oldCap := tb.arrCap
+	var newCap int
+	switch {
+	case oldKind == arrKindEmpty:
+		newCap = tb.initialArrayCap(needLen)
+	case finalKind == oldKind:
+		tb.flags &^= tableFlagExplicitArrayCap
+		newCap = growDouble(oldCap)
+		if newCap < 4 {
+			newCap = 4
+		}
+		if needLen > newCap {
+			newCap = needLen
+		}
+	default:
+		// Upgrade (Num/Bool -> Any), optionally combined with growth.
+		if needLen <= oldCap {
+			if (tb.flags & tableFlagExplicitArrayCap) != 0 {
+				newCap = oldCap
+			} else if oldCap >= 1024 {
+				add := needLen >> 2
+				var reserve int
+				if needLen > maxCap-add {
+					reserve = maxCap
+				} else {
+					reserve = needLen + add
+				}
+				if reserve < defaultArrayCap {
+					reserve = defaultArrayCap
+				}
+				if reserve < oldCap {
+					newCap = reserve
+				} else {
+					newCap = oldCap
+				}
+			} else {
+				newCap = oldCap
+			}
+		} else {
+			tb.flags &^= tableFlagExplicitArrayCap
+			if oldKind == arrKindBool && oldCap >= 1024 {
+				add := needLen >> 1
+				if needLen > maxCap-add {
+					newCap = maxCap
+				} else {
+					newCap = needLen + add
+				}
+			} else {
+				newCap = growDouble(oldCap)
+			}
+			if newCap < needLen {
+				newCap = needLen
+			}
+		}
+	}
+
+	if newCap > maxCap {
+		newCap = maxCap
+	}
+	if newCap < needLen {
+		newCap = needLen
+	}
+
+	switch finalKind {
+	case arrKindNum:
+		dst := make([]uint64, newCap)
+		if oldKind == arrKindNum && alen > 0 {
+			copy(dst[:alen], unsafe.Slice((*uint64)(tb.arrData), alen))
+		}
+		tb.arrData = unsafe.Pointer(unsafe.SliceData(dst))
+	case arrKindBool:
+		dst := make([]uint8, newCap)
+		if oldKind == arrKindBool && alen > 0 {
+			copy(dst[:alen], unsafe.Slice((*uint8)(tb.arrData), alen))
+		}
+		tb.arrData = unsafe.Pointer(unsafe.SliceData(dst))
+	case arrKindAny:
+		dst := make([]tvalue, newCap)
+		if alen > 0 {
+			switch oldKind {
+			case arrKindNum:
+				src := unsafe.Slice((*uint64)(tb.arrData), alen)
+				for i, bits := range src {
+					dst[i] = tvalue{bits: bits}
+				}
+			case arrKindBool:
+				src := unsafe.Slice((*uint8)(tb.arrData), alen)
+				for i, b := range src {
+					dst[i] = tvalue{bits: tagNil | uint64(b)}
+				}
+			case arrKindAny:
+				copy(dst[:alen], unsafe.Slice((*tvalue)(tb.arrData), alen))
+			}
+		}
+		tb.arrData = unsafe.Pointer(unsafe.SliceData(dst))
+	}
+	tb.arrCap = newCap
+	tb.arrayKind = finalKind
+}
+
+// setArrayExistingSlow upgrades an already-allocated Num or Bool array to Any and
+// overwrites existing slot idx (0 <= idx < tb.arrLen). This is a pure storage-layer
+// helper; callers handle metamethods or invoke it from raw operations.
+//
+//go:noinline
+func (tb *LTable) setArrayExistingSlow(idx int, value tvalue) {
+	tb.ensureArrayStorage(tb.arrLen, arrKindAny)
+	*(*tvalue)(unsafe.Add(tb.arrData, uintptr(idx)*tvalueSize)) = value
+}
+
+func (tb *LTable) arraySetInBounds(idx int, value tvalue) {
+	if k := tb.arrayKind; k == arrKindNum {
+		if value.ptr == nil && value.bits <= tagNil {
+			*(*uint64)(unsafe.Add(tb.arrData, uintptr(idx)*unsafe.Sizeof(uint64(0)))) = value.bits
+			return
+		}
+	} else if k == arrKindAny {
+		*(*tvalue)(unsafe.Add(tb.arrData, uintptr(idx)*tvalueSize)) = value
+		return
+	} else {
+		if value.ptr == nil && value.bits >= tagNil && value.bits <= tagTrue {
+			*(*uint8)(unsafe.Add(tb.arrData, uintptr(idx))) = uint8(value.bits - tagNil)
+			return
+		}
+	}
+	tb.setArrayExistingSlow(idx, value)
 }
 
 func (tb *LTable) initNodes(size int) {
@@ -519,6 +809,7 @@ func (tb *LTable) rawPopHashV(key tvalue) (tvalue, bool) {
 				tb.intHashCount--
 			}
 			n.state = nodeDead
+			n.flags = 0
 			n.key = valNil
 			n.hash = 0
 			n.val = valNil
@@ -538,6 +829,10 @@ func (tb *LTable) rawPopHashV(key tvalue) (tvalue, bool) {
 // rawSetHashV inserts, updates, or deletes a non-string key in tb.nodes.
 // String keys must go through rawSetStringHashV so metamethod negative caching stays accurate.
 func (tb *LTable) rawSetHashV(key tvalue, value tvalue) {
+	tb.rawSetHashFlagsV(key, value, 0)
+}
+
+func (tb *LTable) rawSetHashFlagsV(key tvalue, value tvalue, flags uint8) {
 	if key.ptr == nil && key.bits == 0x8000000000000000 {
 		key.bits = 0
 	}
@@ -561,6 +856,7 @@ func (tb *LTable) rawSetHashV(key tvalue, value tvalue) {
 						tb.intHashCount--
 					}
 					n.state = nodeDead
+					n.flags = 0
 					n.val = valNil
 					tb.hashCount--
 					tb.ver++
@@ -596,6 +892,7 @@ func (tb *LTable) rawSetHashV(key tvalue, value tvalue) {
 				t.val = value
 				t.hash = h
 				t.state = nodeLive
+				t.flags = flags
 				tb.hashCount++
 				if isPosIntKey(key) {
 					tb.intHashCount++
@@ -606,13 +903,14 @@ func (tb *LTable) rawSetHashV(key tvalue, value tvalue) {
 			}
 			if int(tb.hashUsed)+1 > len(nodes)-(len(nodes)>>2) {
 				tb.rehashNodes()
-				tb.rawSetHashV(key, value)
+				tb.rawSetHashFlagsV(key, value, flags)
 				return
 			}
 			n.key = key
 			n.val = value
 			n.hash = h
 			n.state = nodeLive
+			n.flags = flags
 			tb.hashCount++
 			tb.hashUsed++
 			if isPosIntKey(key) {
@@ -625,6 +923,7 @@ func (tb *LTable) rawSetHashV(key tvalue, value tvalue) {
 		if n.hash == h && valRawEqual(n.key, key) {
 			if st != nodeLive {
 				n.state = nodeLive
+				n.flags = flags
 				tb.hashCount++
 				if isPosIntKey(key) {
 					tb.intHashCount++
@@ -670,9 +969,9 @@ func (tb *LTable) updateExistingHashIntV(key int, value tvalue) bool {
 
 func (tb *LTable) setArrayIntV(key int, value tvalue) {
 	index := key - 1
-	alen := len(tb.array)
-	if index < alen {
-		tb.array[index] = value
+	alen := tb.arrLen
+	if uint(index) < uint(alen) {
+		tb.arraySetInBounds(index, value)
 		return
 	}
 	if value.isNil() {
@@ -682,52 +981,72 @@ func (tb *LTable) setArrayIntV(key int, value tvalue) {
 		return
 	}
 	// If key already lives in tb.nodes, update in place so active pairs()/next()
-	// cursors are never invalidated by migrating the key into tb.array.
+	// cursors are never invalidated by migrating the key into the array.
 	if tb.intHashCount > 0 && tb.updateExistingHashIntV(key, value) {
 		return
 	}
-	limit := alen * 2
-	if limit < defaultArrayCap {
-		limit = defaultArrayCap
-	}
-	if cap(tb.array) > limit {
-		limit = cap(tb.array)
-	}
-	if key > limit {
-		tb.rawSetHashV(valNumber(LNumber(key)), value)
-		return
-	}
-	if tb.array == nil {
-		initCap := defaultArrayCap
-		if key > initCap {
-			initCap = key
-		}
-		tb.array = make([]tvalue, 0, initCap)
-	}
-	if tb.intHashCount > 0 {
-		for i := alen; i < index; i++ {
-			if dv, ok := tb.rawPopHashV(valNumber(LNumber(i + 1))); ok {
-				tb.array = append(tb.array, dv)
-			} else {
-				tb.array = append(tb.array, valNil)
+	// Fast sequential append when materialized with spare capacity and no sparse int keys.
+	if index == alen && tb.arrayKind != arrKindEmpty && alen < tb.arrCap && tb.intHashCount == 0 {
+		if arrayValCompatible(tb.arrayKind, value) {
+			tb.arrayWriteRaw(index, value)
+			tb.arrLen = key
+			if key >= tb.removedHigh {
+				tb.removedHigh = 0
 			}
+			return
 		}
-		tb.rawPopHashV(valNumber(LNumber(key)))
-		tb.array = append(tb.array, value)
-		if len(tb.array) >= tb.removedHigh {
+		tb.ensureArrayStorage(key, arrKindAny)
+		*(*tvalue)(unsafe.Add(tb.arrData, uintptr(index)*tvalueSize)) = value
+		tb.arrLen = key
+		if key >= tb.removedHigh {
 			tb.removedHigh = 0
 		}
 		return
 	}
-	if index == alen {
-		tb.array = append(tb.array, value)
-	} else {
-		for i := alen; i < index; i++ {
-			tb.array = append(tb.array, valNil)
-		}
-		tb.array = append(tb.array, value)
+	limit := defaultArrayCap
+	if alen > math.MaxInt/2 {
+		limit = math.MaxInt
+	} else if alen*2 > limit {
+		limit = alen * 2
 	}
-	if len(tb.array) >= tb.removedHigh {
+	if tb.arrCap > limit {
+		limit = tb.arrCap
+	}
+	if key > limit {
+		tb.rawSetHashFlagsV(valNumber(LNumber(key)), value, nodeFlagArrayEligible)
+		return
+	}
+	tb.ensureArrayStorage(key, arrayValueKind(value))
+	if tb.intHashCount > 0 {
+		for i := alen; i < index; i++ {
+			if dv, ok := tb.rawPopHashV(valNumber(LNumber(i + 1))); ok {
+				if !arrayValCompatible(tb.arrayKind, dv) {
+					tb.arrLen = i
+					tb.ensureArrayStorage(key, arrKindAny)
+				}
+				tb.arrayWriteRaw(i, dv)
+			} else {
+				tb.arrayWriteHole(i)
+			}
+		}
+		tb.rawPopHashV(valNumber(LNumber(key)))
+		if !arrayValCompatible(tb.arrayKind, value) {
+			tb.arrLen = index
+			tb.ensureArrayStorage(key, arrKindAny)
+		}
+		tb.arrayWriteRaw(index, value)
+		tb.arrLen = key
+		if key >= tb.removedHigh {
+			tb.removedHigh = 0
+		}
+		return
+	}
+	for i := alen; i < index; i++ {
+		tb.arrayWriteHole(i)
+	}
+	tb.arrayWriteRaw(index, value)
+	tb.arrLen = key
+	if key >= tb.removedHigh {
 		tb.removedHigh = 0
 	}
 }
@@ -736,9 +1055,10 @@ func (tb *LTable) rawGetV(key tvalue) tvalue {
 	if key.ptr == nil {
 		if key.bits < tagNil {
 			n := key.number()
-			idx := int(n) - 1
-			if LNumber(idx+1) == n && uint(idx) < uint(len(tb.array)) {
-				return tb.array[idx]
+			k := int(n)
+			idx := k - 1
+			if uint(idx) < uint(tb.arrLen) && LNumber(k) == n {
+				return tb.arrayGetAt(idx)
 			}
 		}
 		return tb.rawGetHashV(key)
@@ -754,14 +1074,17 @@ func (tb *LTable) rawSetV(key tvalue, value tvalue) {
 	if key.ptr == nil {
 		if key.bits < tagNil {
 			n := key.number()
-			idx := int(n) - 1
-			if LNumber(idx+1) == n && uint(idx) < uint(len(tb.array)) {
-				tb.array[idx] = value
-				return
-			}
-			if isArrayKey(n) {
-				tb.setArrayIntV(int(n), value)
-				return
+			k := int(n)
+			if k > 0 && LNumber(k) == n {
+				idx := k - 1
+				if uint(idx) < uint(tb.arrLen) {
+					tb.arraySetInBounds(idx, value)
+					return
+				}
+				if k < MaxArrayIndex {
+					tb.setArrayIntV(k, value)
+					return
+				}
 			}
 		}
 		tb.rawSetHashV(key, value)
@@ -777,8 +1100,8 @@ func (tb *LTable) rawSetV(key tvalue, value tvalue) {
 
 func (tb *LTable) rawGetIntV(key int) tvalue {
 	index := key - 1
-	if uint(index) < uint(len(tb.array)) {
-		return tb.array[index]
+	if uint(index) < uint(tb.arrLen) {
+		return tb.arrayGetAt(index)
 	}
 	if tb.intHashCount > 0 || (key < 1 && tb.hashCount > 0) {
 		return tb.rawGetHashV(valNumber(LNumber(key)))
@@ -787,10 +1110,27 @@ func (tb *LTable) rawGetIntV(key int) tvalue {
 }
 
 func (tb *LTable) rawSetIntV(key int, value tvalue) {
-	if index := key - 1; uint(index) < uint(len(tb.array)) {
-		tb.array[index] = value
+	if index := key - 1; uint(index) < uint(tb.arrLen) {
+		if k := tb.arrayKind; k == arrKindNum {
+			if value.ptr == nil && value.bits <= tagNil {
+				*(*uint64)(unsafe.Add(tb.arrData, uintptr(index)*unsafe.Sizeof(uint64(0)))) = value.bits
+				return
+			}
+		} else if k == arrKindAny {
+			*(*tvalue)(unsafe.Add(tb.arrData, uintptr(index)*tvalueSize)) = value
+			return
+		} else if value.ptr == nil && value.bits >= tagNil && value.bits <= tagTrue {
+			*(*uint8)(unsafe.Add(tb.arrData, uintptr(index))) = uint8(value.bits - tagNil)
+			return
+		}
+		tb.setArrayExistingSlow(index, value)
 		return
 	}
+	tb.rawSetIntSlowV(key, value)
+}
+
+//go:noinline
+func (tb *LTable) rawSetIntSlowV(key int, value tvalue) {
 	if key < 1 || key >= MaxArrayIndex {
 		tb.rawSetHashV(valNumber(LNumber(key)), value)
 		return
@@ -802,25 +1142,38 @@ func (tb *LTable) appendV(value tvalue) {
 	if value.isNil() {
 		return
 	}
-	if tb.intHashCount > 0 || len(tb.array)+1 >= MaxArrayIndex {
+	alen := tb.arrLen
+	if tb.intHashCount > 0 || alen+1 >= MaxArrayIndex {
 		tb.rawSetIntV(tb.Len()+1, value)
 		return
 	}
-	if tb.array == nil {
-		tb.array = make([]tvalue, 0, defaultArrayCap)
+	if tb.arrayKind == arrKindEmpty {
+		tb.setArrayIntV(1, value)
+		return
 	}
-	if len(tb.array) == 0 || !tb.array[len(tb.array)-1].isNil() {
-		tb.array = append(tb.array, value)
-		if len(tb.array) >= tb.removedHigh {
+	if alen == 0 || !tb.arrayLastIsNil() {
+		if alen < tb.arrCap && arrayValCompatible(tb.arrayKind, value) {
+			tb.arrayWriteRaw(alen, value)
+			tb.arrLen = alen + 1
+			if tb.arrLen >= tb.removedHigh {
+				tb.removedHigh = 0
+			}
+			return
+		}
+		tb.ensureArrayStorage(alen+1, arrayValueKind(value))
+		tb.arrayWriteRaw(alen, value)
+		tb.arrLen = alen + 1
+		if tb.arrLen >= tb.removedHigh {
 			tb.removedHigh = 0
 		}
-	} else {
-		tb.array[tb.Len()] = value
+		return
 	}
+	tb.arraySetInBounds(tb.Len(), value)
 }
 
 func (tb *LTable) insertV(i int, value tvalue) {
-	if tb.intHashCount > 0 || len(tb.array)+1 >= MaxArrayIndex || (len(tb.array) > 0 && tb.array[len(tb.array)-1].isNil()) {
+	alen := tb.arrLen
+	if tb.intHashCount > 0 || alen+1 >= MaxArrayIndex || (alen > 0 && tb.arrayLastIsNil()) {
 		n := tb.Len()
 		if i > n {
 			tb.rawSetIntV(i, value)
@@ -836,10 +1189,7 @@ func (tb *LTable) insertV(i int, value tvalue) {
 		tb.rawSetIntV(i, value)
 		return
 	}
-	if tb.array == nil {
-		tb.array = make([]tvalue, 0, defaultArrayCap)
-	}
-	if i > len(tb.array) {
+	if i > alen {
 		tb.rawSetIntV(i, value)
 		return
 	}
@@ -847,11 +1197,32 @@ func (tb *LTable) insertV(i int, value tvalue) {
 		tb.rawSetV(valNumber(LNumber(i)), value)
 		return
 	}
-	i--
-	tb.array = append(tb.array, valNil)
-	copy(tb.array[i+1:], tb.array[i:])
-	tb.array[i] = value
-	if len(tb.array) >= tb.removedHigh {
+	// Here 1 <= i <= alen, so alen >= 1 and tb.arrayKind != arrKindEmpty.
+	targetKind := arrayValueKind(value)
+	if targetKind == arrKindEmpty {
+		targetKind = tb.arrayKind // nil is neutral: preserve Num or Bool storage.
+	}
+	if alen >= tb.arrCap || !arrayValCompatible(tb.arrayKind, value) {
+		tb.ensureArrayStorage(alen+1, targetKind)
+	}
+	idx := i - 1
+	newLen := alen + 1
+	switch tb.arrayKind {
+	case arrKindNum:
+		s := unsafe.Slice((*uint64)(tb.arrData), tb.arrCap)[:newLen]
+		copy(s[idx+1:], s[idx:alen])
+		s[idx] = value.bits
+	case arrKindBool:
+		s := unsafe.Slice((*uint8)(tb.arrData), tb.arrCap)[:newLen]
+		copy(s[idx+1:], s[idx:alen])
+		s[idx] = uint8(value.bits - tagNil)
+	case arrKindAny:
+		s := unsafe.Slice((*tvalue)(tb.arrData), tb.arrCap)[:newLen]
+		copy(s[idx+1:], s[idx:alen])
+		s[idx] = value
+	}
+	tb.arrLen = newLen
+	if newLen >= tb.removedHigh {
 		tb.removedHigh = 0
 	}
 }
@@ -861,11 +1232,12 @@ func (tb *LTable) removeV(pos int) tvalue {
 	if n == 0 || pos > n {
 		return valNil
 	}
+	alen := tb.arrLen
 	if pos <= 0 || pos == n {
-		if n == len(tb.array) {
-			oldval := tb.array[n-1]
-			tb.array[n-1] = valNil
-			tb.array = tb.array[:n-1]
+		if n == alen {
+			oldval := tb.arrayGetAt(n - 1)
+			tb.arrayWriteHole(n - 1)
+			tb.arrLen = n - 1
 			if n > tb.removedHigh {
 				tb.removedHigh = n
 			}
@@ -876,12 +1248,24 @@ func (tb *LTable) removeV(pos int) tvalue {
 		tb.rawSetIntV(n, valNil)
 		return oldval
 	}
-	if tb.intHashCount == 0 && n <= len(tb.array) {
-		oldval := tb.array[pos-1]
-		copy(tb.array[pos-1:n-1], tb.array[pos:n])
-		tb.array[n-1] = valNil
-		if n == len(tb.array) {
-			tb.array = tb.array[:n-1]
+	if tb.intHashCount == 0 && n <= alen {
+		oldval := tb.arrayGetAt(pos - 1)
+		switch tb.arrayKind {
+		case arrKindNum:
+			s := unsafe.Slice((*uint64)(tb.arrData), alen)
+			copy(s[pos-1:n-1], s[pos:n])
+			s[n-1] = tagNil
+		case arrKindBool:
+			s := unsafe.Slice((*uint8)(tb.arrData), alen)
+			copy(s[pos-1:n-1], s[pos:n])
+			s[n-1] = 0
+		case arrKindAny:
+			s := unsafe.Slice((*tvalue)(tb.arrData), alen)
+			copy(s[pos-1:n-1], s[pos:n])
+			s[n-1] = valNil
+		}
+		if n == alen {
+			tb.arrLen = n - 1
 			if n > tb.removedHigh {
 				tb.removedHigh = n
 			}
@@ -893,9 +1277,9 @@ func (tb *LTable) removeV(pos int) tvalue {
 	for k := pos; k < n; k++ {
 		tb.rawSetIntV(k, tb.rawGetIntV(k+1))
 	}
-	if n == len(tb.array) {
-		tb.array[n-1] = valNil
-		tb.array = tb.array[:n-1]
+	if n == tb.arrLen {
+		tb.arrayWriteHole(n - 1)
+		tb.arrLen = n - 1
 		if n > tb.removedHigh {
 			tb.removedHigh = n
 		}
@@ -926,31 +1310,66 @@ func (tb *LTable) firstNonArrayCursorV() (tvalue, tvalue, uint8, int, bool) {
 	return valNil, valNil, 0, 0, false
 }
 
+// scanArrayHoleV scans the materialized array starting at start (0-based) for the
+// next non-nil entry and returns (1-based index, value, found).
+//
+//go:noinline
+func (tb *LTable) scanArrayHoleV(start int) (int, tvalue, bool) {
+	alen := tb.arrLen
+	if uint(start) >= uint(alen) {
+		return 0, valNil, false
+	}
+	switch tb.arrayKind {
+	case arrKindNum:
+		for off, bits := range unsafe.Slice((*uint64)(tb.arrData), alen)[start:] {
+			if bits != tagNil {
+				return start + off + 1, tvalue{bits: bits}, true
+			}
+		}
+	case arrKindAny:
+		for off, v := range unsafe.Slice((*tvalue)(tb.arrData), alen)[start:] {
+			if !v.isNil() {
+				return start + off + 1, v, true
+			}
+		}
+	case arrKindBool:
+		for off, b := range unsafe.Slice((*uint8)(tb.arrData), alen)[start:] {
+			if b != 0 {
+				return start + off + 1, tvalue{bits: tagNil | uint64(b)}, true
+			}
+		}
+	}
+	return 0, valNil, false
+}
+
+func (tb *LTable) scanArrayFrom(start int) (tvalue, tvalue, uint8, int, bool) {
+	if idx, v, ok := tb.scanArrayHoleV(start); ok {
+		return valNumber(LNumber(idx)), v, iterSecArray, idx, true
+	}
+	return valNil, valNil, 0, 0, false
+}
+
 //go:noinline
 func (tb *LTable) nextCursorV(key tvalue) (tvalue, tvalue, uint8, int, bool) {
 	if key.isNil() {
-		for i := 0; i < len(tb.array); i++ {
-			if v := tb.array[i]; !v.isNil() {
-				return valNumber(LNumber(i + 1)), v, iterSecArray, i + 1, true
-			}
+		if rk, rv, sec, nextIdx, ok := tb.scanArrayFrom(0); ok {
+			return rk, rv, sec, nextIdx, true
 		}
 		return tb.firstNonArrayCursorV()
 	}
 
 	if key.isNumber() {
 		kv := key.number()
-		if kv >= 1 && kv <= LNumber(len(tb.array)) {
+		if kv >= 1 && kv <= LNumber(tb.arrLen) {
 			index := int(kv)
 			if LNumber(index) == kv {
-				for ; index < len(tb.array); index++ {
-					if v := tb.array[index]; !v.isNil() {
-						return valNumber(LNumber(index + 1)), v, iterSecArray, index + 1, true
-					}
+				if rk, rv, sec, nextIdx, ok := tb.scanArrayFrom(index); ok {
+					return rk, rv, sec, nextIdx, true
 				}
 				return tb.firstNonArrayCursorV()
 			}
-		} else if tb.removedHigh > len(tb.array) && kv >= 1 && kv <= LNumber(tb.removedHigh) {
-			// Continue traversal into hash/shape entries after table.remove shrinks tb.array
+		} else if tb.removedHigh > tb.arrLen && kv >= 1 && kv <= LNumber(tb.removedHigh) {
+			// Continue traversal into hash/shape entries after table.remove shrinks arrLen
 			// below the active key, ignoring any stale tombstones from before array growth.
 			index := int(kv)
 			if LNumber(index) == kv {
@@ -1011,14 +1430,37 @@ func (tb *LTable) nextV(key tvalue) (tvalue, tvalue) {
 // --- Public drop-in LTable API ---
 
 func (tb *LTable) lenArraySparse() int {
-	arr := tb.array
-	i, j := 0, len(arr)
-	for j-i > 1 {
-		m := int(uint(i+j) >> 1)
-		if arr[m-1].isNil() {
-			j = m
-		} else {
-			i = m
+	i, j := 0, tb.arrLen
+	switch tb.arrayKind {
+	case arrKindNum:
+		arr := unsafe.Slice((*uint64)(tb.arrData), j)
+		for j-i > 1 {
+			m := int(uint(i+j) >> 1)
+			if arr[m-1] == tagNil {
+				j = m
+			} else {
+				i = m
+			}
+		}
+	case arrKindAny:
+		arr := unsafe.Slice((*tvalue)(tb.arrData), j)
+		for j-i > 1 {
+			m := int(uint(i+j) >> 1)
+			if arr[m-1].isNil() {
+				j = m
+			} else {
+				i = m
+			}
+		}
+	case arrKindBool:
+		arr := unsafe.Slice((*uint8)(tb.arrData), j)
+		for j-i > 1 {
+			m := int(uint(i+j) >> 1)
+			if arr[m-1] == 0 {
+				j = m
+			} else {
+				i = m
+			}
 		}
 	}
 	return i
@@ -1026,8 +1468,8 @@ func (tb *LTable) lenArraySparse() int {
 
 // Len returns length of this LTable without using __len.
 func (tb *LTable) Len() int {
-	j := len(tb.array)
-	if j > 0 && tb.array[j-1].isNil() {
+	j := tb.arrLen
+	if j > 0 && tb.arrayLastIsNil() {
 		return tb.lenArraySparse()
 	}
 	if tb.intHashCount == 0 {
@@ -1070,11 +1512,31 @@ func (tb *LTable) Insert(i int, value LValue) {
 // MaxN returns a maximum number key that nil value does not exist before it.
 func (tb *LTable) MaxN() int {
 	max := 0
-	if tb.array != nil {
-		for i := len(tb.array) - 1; i >= 0; i-- {
-			if !tb.array[i].isNil() {
-				max = i + 1
-				break
+	if alen := tb.arrLen; alen > 0 {
+		switch tb.arrayKind {
+		case arrKindNum:
+			arr := unsafe.Slice((*uint64)(tb.arrData), alen)
+			for i := alen - 1; i >= 0; i-- {
+				if arr[i] != tagNil {
+					max = i + 1
+					break
+				}
+			}
+		case arrKindAny:
+			arr := unsafe.Slice((*tvalue)(tb.arrData), alen)
+			for i := alen - 1; i >= 0; i-- {
+				if !arr[i].isNil() {
+					max = i + 1
+					break
+				}
+			}
+		case arrKindBool:
+			arr := unsafe.Slice((*uint8)(tb.arrData), alen)
+			for i := alen - 1; i >= 0; i-- {
+				if arr[i] != 0 {
+					max = i + 1
+					break
+				}
 			}
 		}
 	}
@@ -1083,9 +1545,11 @@ func (tb *LTable) MaxN() int {
 			n := &tb.nodes[i]
 			if n.state == nodeLive && n.key.isNumber() {
 				num := n.key.number()
-				if isArrayKey(num) {
-					if iv := int(num); iv > max {
-						max = iv
+				if (n.flags&nodeFlagArrayEligible) != 0 || isArrayKey(num) {
+					if num >= 1 && num < 9223372036854775808.0 && num <= LNumber(math.MaxInt) {
+						if iv := int(num); iv > max && LNumber(iv) == num {
+							max = iv
+						}
 					}
 				}
 			}
@@ -1131,7 +1595,30 @@ func (tb *LTable) RawGet(key LValue) LValue {
 
 // RawGetInt returns an LValue at position `key` without __index metamethod.
 func (tb *LTable) RawGetInt(key int) LValue {
-	return valToLValue(tb.rawGetIntV(key))
+	if index := key - 1; uint(index) < uint(tb.arrLen) {
+		switch tb.arrayKind {
+		case arrKindNum:
+			if bits := *(*uint64)(unsafe.Add(tb.arrData, uintptr(index)*unsafe.Sizeof(uint64(0)))); bits != tagNil {
+				return LNumber(math.Float64frombits(bits))
+			}
+			return LNil
+		case arrKindAny:
+			return valToLValue(*(*tvalue)(unsafe.Add(tb.arrData, uintptr(index)*tvalueSize)))
+		case arrKindBool:
+			b := *(*uint8)(unsafe.Add(tb.arrData, uintptr(index)))
+			if b == 2 {
+				return LTrue
+			}
+			if b == 1 {
+				return LFalse
+			}
+			return LNil
+		}
+	}
+	if tb.intHashCount > 0 || (key < 1 && tb.hashCount > 0) {
+		return valToLValue(tb.rawGetHashV(valNumber(LNumber(key))))
+	}
+	return LNil
 }
 
 // RawGetH returns an LValue associated with a given key without __index metamethod.
@@ -1150,9 +1637,11 @@ func (tb *LTable) RawGetString(key string) LValue {
 
 // ForEach iterates over this table of elements, yielding each in turn to a given function.
 func (tb *LTable) ForEach(cb func(LValue, LValue)) {
-	arr := tb.array
-	for i := 0; i < len(arr); i++ {
-		if v := arr[i]; !v.isNil() {
+	limit := tb.arrLen
+	scanned := 0
+	for i := 0; i < limit && i < tb.arrLen; i++ {
+		scanned = i + 1
+		if v := tb.arrayGetAt(i); !v.isNil() {
 			cb(LNumber(i+1), valToLValue(v))
 		}
 	}
@@ -1168,9 +1657,16 @@ func (tb *LTable) ForEach(cb func(LValue, LValue)) {
 			return
 		}
 		nodes := tb.nodes
+		checkDup := scanned > 0 && tb.intHashCount > 0
 		for i := range nodes {
 			n := &nodes[i]
 			if n.state == nodeLive {
+				if checkDup && n.key.isNumber() {
+					kv := n.key.number()
+					if kv >= 1 && kv <= LNumber(scanned) && LNumber(int(kv)) == kv {
+						continue
+					}
+				}
 				cb(valToLValue(n.key), valToLValue(n.val))
 			}
 		}

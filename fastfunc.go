@@ -204,11 +204,11 @@ func execFastFunc(L *LState, fn *LFunction, reg *registry, regArr []tvalue, RA, 
 		}
 		v := regArr[RA+1]
 		if v.isTable() {
-			if v.table().Metatable == LNil {
+			if isStandardNoMeta(v.table().Metatable) {
 				return finishFastFunc1(reg, regArr, RA, nargs, nret, valNil)
 			}
 		} else if v.isUserData() {
-			if v.userData().Metatable == LNil {
+			if isStandardNoMeta(v.userData().Metatable) {
 				return finishFastFunc1(reg, regArr, RA, nargs, nret, valNil)
 			}
 		}
@@ -219,7 +219,7 @@ func execFastFunc(L *LState, fn *LFunction, reg *registry, regArr []tvalue, RA, 
 			return false
 		}
 		tb := regArr[RA+1].table()
-		if tb.Metatable != LNil {
+		if !isStandardNoMeta(tb.Metatable) {
 			return false
 		}
 		mt := regArr[RA+2]

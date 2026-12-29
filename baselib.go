@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"unsafe"
 )
 
 /* basic functions {{{ */
@@ -495,8 +496,39 @@ func baseUnpack(L *LState) int {
 	top := reg.top
 	reg.checkSize(top + n)
 	dst := reg.array[top : top+n]
-	if start >= 1 && end <= len(tb.array) {
-		copy(dst, tb.array[start-1:end])
+	if start >= 1 && end <= tb.arrLen {
+		switch tb.arrayKind {
+		case arrKindNum:
+			src := unsafe.Slice((*uint64)(tb.arrData), tb.arrLen)[start-1 : end]
+			d := dst
+			for len(src) >= 4 && len(d) >= 4 {
+				setSlotBits(&d[0], src[0])
+				setSlotBits(&d[1], src[1])
+				setSlotBits(&d[2], src[2])
+				setSlotBits(&d[3], src[3])
+				src = src[4:]
+				d = d[4:]
+			}
+			for j := 0; j < len(src) && j < len(d); j++ {
+				setSlotBits(&d[j], src[j])
+			}
+		case arrKindAny:
+			copy(dst, unsafe.Slice((*tvalue)(tb.arrData), tb.arrLen)[start-1:end])
+		case arrKindBool:
+			src := unsafe.Slice((*uint8)(tb.arrData), tb.arrLen)[start-1 : end]
+			d := dst
+			for len(src) >= 4 && len(d) >= 4 {
+				setSlotBits(&d[0], tagNil|uint64(src[0]))
+				setSlotBits(&d[1], tagNil|uint64(src[1]))
+				setSlotBits(&d[2], tagNil|uint64(src[2]))
+				setSlotBits(&d[3], tagNil|uint64(src[3]))
+				src = src[4:]
+				d = d[4:]
+			}
+			for j := 0; j < len(src) && j < len(d); j++ {
+				setSlotBits(&d[j], tagNil|uint64(src[j]))
+			}
+		}
 	} else {
 		for j := 0; j < n; j++ {
 			dst[j] = tb.rawGetIntV(start + j)

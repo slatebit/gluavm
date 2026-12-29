@@ -1,8 +1,11 @@
 package lua
 
 import (
+	"math"
+	"slices"
 	"sort"
 	"strings"
+	"unsafe"
 )
 
 func OpenTable(L *LState) int {
@@ -30,9 +33,89 @@ func tableSort(L *LState) int {
 	if n <= 1 {
 		return 0
 	}
-	if n <= len(tbl.array) {
-		sort.Sort(valueArraySorter{L, fn, tbl.array[:n]})
-		return 0
+	if fn == nil && n <= tbl.arrLen {
+		switch tbl.arrayKind {
+		case arrKindNum:
+			nums := unsafe.Slice((*uint64)(tbl.arrData), n)
+			pureFinite := true
+			for _, bits := range nums {
+				if bits == tagNil {
+					pureFinite = false
+					break
+				}
+				f := math.Float64frombits(bits)
+				if f != f {
+					pureFinite = false
+					break
+				}
+			}
+			if pureFinite {
+				slices.SortFunc(nums, func(a, b uint64) int {
+					fa := math.Float64frombits(a)
+					fb := math.Float64frombits(b)
+					if fa < fb {
+						return -1
+					}
+					if fa > fb {
+						return 1
+					}
+					return 0
+				})
+				return 0
+			}
+		case arrKindAny:
+			vals := unsafe.Slice((*tvalue)(tbl.arrData), n)
+			if vals[0].isNumber() {
+				pureFinite := true
+				for _, v := range vals {
+					if !v.isNumber() {
+						pureFinite = false
+						break
+					}
+					f := math.Float64frombits(v.bits)
+					if f != f {
+						pureFinite = false
+						break
+					}
+				}
+				if pureFinite {
+					slices.SortFunc(vals, func(a, b tvalue) int {
+						fa := math.Float64frombits(a.bits)
+						fb := math.Float64frombits(b.bits)
+						if fa < fb {
+							return -1
+						}
+						if fa > fb {
+							return 1
+						}
+						return 0
+					})
+					return 0
+				}
+			} else if vals[0].isString() {
+				allStrings := true
+				for _, v := range vals {
+					if !v.isString() {
+						allStrings = false
+						break
+					}
+				}
+				if allStrings {
+					slices.SortFunc(vals, func(a, b tvalue) int {
+						sa := a.str()
+						sb := b.str()
+						if sa < sb {
+							return -1
+						}
+						if sa > sb {
+							return 1
+						}
+						return 0
+					})
+					return 0
+				}
+			}
+		}
 	}
 	sort.Sort(tableSparseSorter{L, fn, tbl, n})
 	return 0

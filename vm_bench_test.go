@@ -1240,6 +1240,21 @@ func BenchmarkVM_ArrayHoleMetaIndex(b *testing.B) {
 	`, nil)
 }
 
+func BenchmarkVM_ArrayHoleMetaIndexConst(b *testing.B) {
+	runBenchLua(b, `
+		local t = setmetatable({ 1, 2, 3, 4 }, { __index = function() return 5 end })
+		t[2] = nil
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				s = s + t[2]
+			end
+			return s
+		end
+		assert(run() == 5000)
+	`, nil)
+}
+
 func BenchmarkVM_DenseLen(b *testing.B) {
 	runBenchLua(b, `
 		local t = { 1, 2, 3, 4 }
@@ -1581,4 +1596,550 @@ func BenchmarkVM_NumberPtrOverwrite(b *testing.B) {
 		b.Fatalf("unexpected final slot state: %+v", slots[63])
 	}
 	runtime.KeepAlive(L)
+}
+
+func BenchmarkVM_BoolArraySieve(b *testing.B) {
+	runBenchLua(b, `
+		local m = 20000
+		local p = {}
+		function run()
+			for i = 2, m do p[i] = true end
+			local count = 0
+			for i = 2, m do
+				if p[i] then
+					for k = i + i, m, i do p[k] = false end
+					count = count + 1
+				end
+			end
+			return count
+		end
+		assert(run() == 2262)
+	`, nil)
+}
+
+func BenchmarkVM_NumArrayGrow(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local a = {}
+			for i = 1, 10000 do
+				a[i] = i * 0.5
+			end
+			return a[10000]
+		end
+		assert(run() == 5000)
+	`, nil)
+}
+
+func BenchmarkVM_AnyArrayReadWrite(b *testing.B) {
+	runBenchLua(b, `
+		local a = {}
+		for i = 1, 1000 do a[i] = { x = i } end
+		function run()
+			local s = 0
+			for i = 1, 1000 do
+				local o = a[i]
+				a[i] = o
+				s = s + o.x
+			end
+			return s
+		end
+		assert(run() == 500500)
+	`, nil)
+}
+
+func BenchmarkVM_NumArraySort(b *testing.B) {
+	runBenchLua(b, `
+		local src = {}
+		local x = 12345
+		for i = 1, 1000 do
+			x = (x * 16807) % 2147483647
+			src[i] = x - 1073741824
+		end
+		local buf = {}
+		for i = 1, 1000 do buf[i] = src[i] end
+		function run()
+			for i = 1, 1000 do buf[i] = src[i] end
+			table.sort(buf)
+			return buf[1]
+		end
+	`, nil)
+}
+
+func BenchmarkVM_AnyRefilledNumArraySort(b *testing.B) {
+	runBenchLua(b, `
+		local src = {}
+		local x = 12345
+		for i = 1, 1000 do
+			x = (x * 16807) % 2147483647
+			src[i] = x - 1073741824
+		end
+		local buf = { "temporary" }
+		for i = 1, 1000 do buf[i] = src[i] end
+		function run()
+			for i = 1, 1000 do buf[i] = src[i] end
+			table.sort(buf)
+			return buf[1]
+		end
+	`, nil)
+}
+
+func BenchmarkVM_DenseStringSort(b *testing.B) {
+	runBenchLua(b, `
+		local src = {}
+		local x = 54321
+		for i = 1, 500 do
+			x = (x * 16807) % 2147483647
+			src[i] = string.format("k_%08x", x)
+		end
+		local buf = {}
+		for i = 1, 500 do buf[i] = src[i] end
+		function run()
+			for i = 1, 500 do buf[i] = src[i] end
+			table.sort(buf)
+			return buf[1]
+		end
+	`, nil)
+}
+
+func BenchmarkVM_CustomSortNumArray(b *testing.B) {
+	runBenchLua(b, `
+		local src = {}
+		local x = 12345
+		for i = 1, 1000 do
+			x = (x * 16807) % 2147483647
+			src[i] = x - 1073741824
+		end
+		local buf = {}
+		for i = 1, 1000 do buf[i] = src[i] end
+		local cmp = function(a, b) return a < b end
+		function run()
+			for i = 1, 1000 do buf[i] = src[i] end
+			table.sort(buf, cmp)
+			return buf[1]
+		end
+		run()
+		for i = 1, 999 do assert(buf[i] <= buf[i + 1]) end
+	`, nil)
+}
+
+func BenchmarkVM_CustomSortObjectArray(b *testing.B) {
+	runBenchLua(b, `
+		local src = {}
+		local x = 54321
+		for i = 1, 1000 do
+			x = (x * 16807) % 2147483647
+			src[i] = { x = x - 1073741824 }
+		end
+		local buf = {}
+		for i = 1, 1000 do buf[i] = src[i] end
+		local cmp = function(a, b) return a.x < b.x end
+		function run()
+			for i = 1, 1000 do buf[i] = src[i] end
+			table.sort(buf, cmp)
+			return buf[1].x
+		end
+		run()
+		for i = 1, 999 do assert(buf[i].x <= buf[i + 1].x) end
+	`, nil)
+}
+
+func BenchmarkVM_NewTableBoolArray(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local c = 0
+			for i = 1, 500 do
+				local t = { true, false, true, false }
+				if t[1] then c = c + 1 end
+			end
+			return c
+		end
+		assert(run() == 500)
+	`, nil)
+}
+
+func BenchmarkVM_NewTableMixedArray(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local c = 0
+			for i = 1, 500 do
+				local t = { i, "x", true, i + 1 }
+				c = c + t[1]
+			end
+			return c
+		end
+		assert(run() == 125250)
+	`, nil)
+}
+
+func BenchmarkVM_MixedArrayUpgradeAt51(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("function run()\n  local t = {")
+	for i := 1; i <= 50; i++ {
+		sb.WriteString("1,")
+	}
+	sb.WriteString(`"x",`)
+	for i := 52; i <= 1000; i++ {
+		sb.WriteString("2,")
+	}
+	sb.WriteString("}\n  return #t\nend\nassert(run() == 1000)")
+	runBenchLua(b, sb.String(), nil)
+}
+
+func BenchmarkVM_MixedArrayUpgradeAt501(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("function run()\n  local t = {")
+	for i := 1; i <= 500; i++ {
+		sb.WriteString("1,")
+	}
+	sb.WriteString(`"x",`)
+	for i := 502; i <= 1000; i++ {
+		sb.WriteString("2,")
+	}
+	sb.WriteString("}\n  return #t\nend\nassert(run() == 1000)")
+	runBenchLua(b, sb.String(), nil)
+}
+
+func BenchmarkVM_LargeMixedConstructor(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("function run()\n  local t = {")
+	for i := 1; i <= 50; i++ {
+		sb.WriteString("1,")
+	}
+	sb.WriteString(`"mix",`)
+	for i := 52; i <= 4000; i++ {
+		sb.WriteString("2,")
+	}
+	sb.WriteString("}\n  return #t\nend\nassert(run() == 4000)")
+	runBenchLua(b, sb.String(), nil)
+}
+
+func BenchmarkVM_UnpackNumArray(b *testing.B) {
+	runBenchLua(b, `
+		local a = {}
+		for i = 1, 100 do a[i] = i end
+		local function sum5(x1, x2, x3, x4, x5) return x1 + x2 + x3 + x4 + x5 end
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				s = s + sum5(unpack(a, 1, 5))
+			end
+			return s
+		end
+		assert(run() == 7500)
+	`, nil)
+}
+
+func BenchmarkVM_SmallArrayGrow(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local s = 0
+			for i = 1, 500 do
+				local a = { i }
+				a[2] = i + 1
+				a[3] = i + 2
+				s = s + a[3]
+			end
+			return s
+		end
+		assert(run() == 126250)
+	`, nil)
+}
+
+func BenchmarkVM_ExplicitReserveFill(b *testing.B) {
+	L := NewState()
+	defer L.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tb := L.CreateTable(4096, 0)
+		for j := 1; j <= 4096; j++ {
+			tb.RawSetInt(j, LNumber(j))
+		}
+	}
+}
+
+func BenchmarkVM_NumToAnyUpgrade(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local a = {}
+			for i = 1, 4096 do a[i] = i end
+			a[1] = "str"
+			return a[4096]
+		end
+		assert(run() == 4096)
+	`, nil)
+}
+
+func BenchmarkVM_BoolToAnyUpgrade(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local a = {}
+			for i = 1, 4096 do a[i] = true end
+			a[1] = "str"
+			return a[4096]
+		end
+		assert(run() == true)
+	`, nil)
+}
+
+func BenchmarkVM_BoolClearByNilThenUpgrade(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local a = {}
+			for i = 1, 4096 do a[i] = true end
+			for i = 1, 4096 do a[i] = nil end
+			a[1] = "str"
+			return a[1]
+		end
+		assert(run() == "str")
+	`, nil)
+}
+
+func BenchmarkVM_SparseAbsorbWithGrow(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local t = {}
+			t[40] = "forty"
+			for i = 1, 32 do t[i] = i end
+			t[41] = 41
+			return t[40]
+		end
+		assert(run() == "forty")
+	`, nil)
+}
+
+func BenchmarkVM_ArrayStoreOnly(b *testing.B) {
+	runBenchLua(b, `
+		local a = {}
+		for i = 1, 1000 do a[i] = i end
+		function run()
+			for i = 1, 1000 do
+				a[i] = i + 1
+			end
+			return a[1000]
+		end
+		assert(run() == 1001)
+	`, nil)
+}
+
+func BenchmarkVM_ArrayFill(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local a = {}
+			for i = 1, 1000 do
+				a[i] = i
+			end
+			return a[1000]
+		end
+		assert(run() == 1000)
+	`, nil)
+}
+
+func BenchmarkVM_PairsAlternatingHoles(b *testing.B) {
+	runBenchLua(b, `
+		local t = {}
+		for i = 1, 4096 do t[i] = i end
+		for i = 2, 4096, 2 do t[i] = nil end
+		function run()
+			local s = 0
+			for k, v in pairs(t) do
+				s = s + v
+			end
+			return s
+		end
+		assert(run() == 4194304)
+	`, nil)
+}
+
+func BenchmarkVM_PairsRandom25PercentHoles(b *testing.B) {
+	runBenchLua(b, `
+		local t = {}
+		local x = 24681
+		local live = 0
+		for i = 1, 4096 do
+			x = (x * 16807) % 2147483647
+			if x >= 536870912 then
+				t[i] = i
+				live = live + 1
+			end
+		end
+		assert(live >= 2950 and live <= 3200, "unexpected live count: " .. live)
+		function run()
+			local s = 0
+			for k, v in pairs(t) do s = s + v end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_PairsRandom50PercentHoles(b *testing.B) {
+	runBenchLua(b, `
+		local t = {}
+		local x = 13579
+		local live = 0
+		for i = 1, 4096 do
+			x = (x * 16807) % 2147483647
+			if x < 1073741824 then
+				t[i] = i
+				live = live + 1
+			end
+		end
+		assert(live >= 1900 and live <= 2200, "unexpected live count: " .. live)
+		function run()
+			local s = 0
+			for k, v in pairs(t) do s = s + v end
+			return s
+		end
+	`, nil)
+}
+
+func BenchmarkVM_PairsBoolSparse(b *testing.B) {
+	runBenchLua(b, `
+		local t = {}
+		for i = 1, 4096 do
+			if i % 3 == 0 then t[i] = true end
+		end
+		function run()
+			local c = 0
+			for k, v in pairs(t) do
+				if v then c = c + 1 end
+			end
+			return c
+		end
+		assert(run() == 1365)
+	`, nil)
+}
+
+func BenchmarkVM_TableInsertDense(b *testing.B) {
+	runBenchLua(b, `
+		function run()
+			local a = {}
+			for i = 1, 1000 do
+				table.insert(a, i)
+			end
+			return #a
+		end
+		assert(run() == 1000)
+	`, nil)
+}
+
+func BenchmarkGo_LTableAppendNumber(b *testing.B) {
+	L := NewState()
+	defer L.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tb := L.CreateTable(0, 0)
+		for j := 1; j <= 1000; j++ {
+			tb.Append(LNumber(j))
+		}
+	}
+}
+
+func BenchmarkGo_LTableAppendAny(b *testing.B) {
+	L := NewState()
+	defer L.Close()
+	v := LString("item")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tb := L.CreateTable(0, 0)
+		for j := 1; j <= 1000; j++ {
+			tb.Append(v)
+		}
+	}
+}
+
+func BenchmarkVM_CoroutineResumeDirect(b *testing.B) {
+	runBenchLua(b, `
+		local resume, yield = coroutine.resume, coroutine.yield
+		local co = coroutine.create(function(v)
+			while true do
+				v = yield(v + 1)
+			end
+		end)
+		function run()
+			local v = 0
+			local ok
+			for i = 1, 2000 do
+				ok, v = resume(co, v)
+			end
+			return v
+		end
+		assert(run() == 2000)
+	`, nil)
+}
+
+func BenchmarkVM_CoroutineResumeArrayLookup(b *testing.B) {
+	runBenchLua(b, `
+		local resume, yield = coroutine.resume, coroutine.yield
+		local co = coroutine.create(function(v)
+			while true do
+				v = yield(v + 1)
+			end
+		end)
+		local a = { co }
+		local k = 1
+		function run()
+			local v = 0
+			local ok
+			for i = 1, 2000 do
+				ok, v = resume(a[k], v)
+			end
+			return v
+		end
+		assert(run() == 2000)
+	`, nil)
+}
+
+func BenchmarkGo_RawSetIntNum(b *testing.B) {
+	L := NewState()
+	defer L.Close()
+	tb := L.CreateTable(256, 0)
+	for j := 1; j <= 256; j++ {
+		tb.RawSetInt(j, LNumber(j))
+	}
+	var v LValue = LNumber(42)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := 1; j <= 256; j++ {
+			tb.RawSetInt(j, v)
+		}
+	}
+}
+
+func BenchmarkGo_RawSetIntAny(b *testing.B) {
+	L := NewState()
+	defer L.Close()
+	tb := L.CreateTable(256, 0)
+	var v LValue = LString("item")
+	for j := 1; j <= 256; j++ {
+		tb.RawSetInt(j, v)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := 1; j <= 256; j++ {
+			tb.RawSetInt(j, v)
+		}
+	}
+}
+
+func BenchmarkGo_RawGetIntBool(b *testing.B) {
+	L := NewState()
+	defer L.Close()
+	tb := L.CreateTable(256, 0)
+	for j := 1; j <= 256; j++ {
+		tb.RawSetInt(j, LBool(j%2 == 0))
+	}
+	var sink LValue
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := 1; j <= 256; j++ {
+			sink = tb.RawGetInt(j)
+		}
+	}
+	runtime.KeepAlive(sink)
 }
