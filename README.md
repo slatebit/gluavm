@@ -7,17 +7,17 @@
 
 **gluavm** is a high-performance, low-allocation Lua 5.1 (+ Lua 5.2 `goto`) virtual machine and compiler written in pure Go—with **zero cgo**, **zero JIT**, and **zero external dependencies**.
 
-Designed as a drop-in replacement for [`yuin/gopher-lua`](https://github.com/yuin/gopher-lua), `gluavm` replaces the core execution engine, value representation, table layout, and inline caching architecture to reach **77%–84% of native C Lua 5.1.5 speed** (and **2.3x–3.1x faster than `gopher-lua`**) while keeping Go API compatibility and eliminating hot-path allocations.
+Designed as a drop-in replacement for [`yuin/gopher-lua`](https://github.com/yuin/gopher-lua), `gluavm` replaces the core execution engine, value representation, table layout, and inline caching architecture to reach **93%–105% of native C Lua 5.1.5 speed** (and **2.8x–3.5x faster than `gopher-lua`**) while keeping Go API compatibility and eliminating hot-path allocations.
 
 ## Why gluavm?
 
 | Area | Upstream `gopher-lua` | `gluavm` |
 |---|---|---|
 | **Value representation** | Boxed `LValue` interface on every register, upvalue, and table slot | **16-byte Go-GC-safe tagged value** (`tvalue`) internally; zero interface boxing on hot paths |
-| **Table storage** | Dual Go `map`s (`dict` + `strdict`) + array slice | **112-byte Shape-backed `LTable`**: dense array + compile-time & dynamic hidden classes (shapes) + unified open-addressing hash fallback |
-| **Field & OOP dispatch** | Map lookup + metatable chain walk on every access | **32-byte pointer-free 4-mode inline cache**: Dictionary, 2-way Shape (with missing-slot cache), dynamic Shape transitions, and 2-way self-index prototype method IC |
-| **VM dispatch & calls** | Closure-based dispatch, interface-boxed frames, per-step checks | Single-loop specialized bytecode VM, devirtualized call-frame stack, upfront frame capacity checks, amortized `context.Context` checks |
-| **Iteration & built-ins** | Allocates closure/iterators and boxes numbers on `pairs`/`ipairs`/`math`/`string` | **Zero-allocation** pointer-free `pairs`/`ipairs` cursor caches and fast-path built-in dispatch |
+| **Table storage** | Dual Go `map`s (`dict` + `strdict`) + array slice | **112-byte Shape-backed `LTable`**: compact GC-free typed arrays (`[]uint64` / `[]uint8`) + compile-time & dynamic hidden classes (shapes) + unified open-addressing hash fallback |
+| **Field, global & OOP dispatch** | Map lookup + metatable chain walk on every access | **32-byte pointer-free inline cache**: Dictionary, 2-way Shape (with missing-slot cache), dynamic Shape transitions, 2-way self-index prototype method IC, and table-level stable slots + fused `OP_GETGLOBALKS` global field access |
+| **VM dispatch & calls** | Closure-based dispatch, interface-boxed frames, per-step checks | Slim single-loop specialized bytecode VM (`624 B` stack frame), devirtualized call-frame stack, lightweight coroutines, upfront frame capacity checks, amortized `context.Context` checks |
+| **Iteration, I/O & built-ins** | Allocates closure/iterators and boxes numbers on `pairs`/`ipairs`/`math`/`string`; unbuffered `io.stdout` | **Zero-allocation** pointer-free `pairs`/`ipairs` cursor caches, zero-alloc typed `table.sort`, buffered `io.stdout`, and fast-path built-in dispatch |
 | **Go ↔ Lua boundary** | Boxed `LValue` only | Compatible `LValue` API + optional **zero-allocation unboxed APIs** (`PushNumber`/`GetNumber`, `PushString`/`GetString`, `PushBool`/`GetBool`) |
 | **Lua 5.1 correctness** | Multiple silent data-corruption & host-panic bugs | Fixes parallel-assignment corruption, `and` short-circuit bugs, upvalue-lifecycle corruption, and Go host panics ([details](docs/upstream-bugs.md)) |
 
@@ -27,37 +27,37 @@ All optimizations stay 100% standard pure Go: compiles on 64-bit and 32-bit targ
 
 ### Core VM Benchmarks (vs `yuin/gopher-lua`)
 
-Measured back-to-back against upstream `yuin/gopher-lua` (`75f4976`) on Windows amd64 (`13th Gen Intel Core i9-13900HX`, pinned to all 8 P-cores / `GOMAXPROCS=16`, Go 1.23.8, `benchstat` over 6 interleaved runs with `-benchtime=300ms`; all 19 core VM benchmarks `p=0.002`):
+Measured back-to-back against upstream `yuin/gopher-lua` (`75f4976`) on Windows amd64 (`13th Gen Intel Core i9-13900HX`, pinned to all 8 P-cores / `GOMAXPROCS=16`, Go 1.23.8, `benchstat` over 6 runs with `-benchtime=300ms`; all 19 core VM benchmarks `p=0.002`):
 
 | Benchmark | `gopher-lua` (`sec/op`) | `gluavm` (`sec/op`) | Speedup | `gopher-lua` → `gluavm` (`B/op`, `allocs/op`) |
 |---|---:|---:|---:|---|
-| `VM_IPairs` | `71.17µ` | `7.39µ` | **-89.62% (9.63x)** | `23.3Ki, 2030` → **`0 B, 0`** |
-| `VM_Pairs` | `302.50µ` | `34.07µ` | **-88.74% (8.88x)** | `24.9Ki, 99` → **`0 B, 0`** |
-| `VM_TableCreatePopulate` | `339.08µ` | `59.90µ` | **-82.33% (5.66x)** | `476.4Ki, 8092` → `109.4Ki, 1000` (-77.0% B, -87.6% allocs) |
-| `VM_MetatableAdd` | `310.59µ` | `83.45µ` | **-73.13% (3.72x)** | `403.7Ki, 5552` → `109.4Ki, 1000` (-72.9% B, -82.0% allocs) |
-| `VM_BuiltinCalls` | `358.77µ` | `97.60µ` | **-72.80% (3.68x)** | `67.3Ki, 3144` → **`0 B, 0`** |
-| `VM_MathCalls` | `270.04µ` | `74.06µ` | **-72.57% (3.65x)** | `91.7Ki, 6179` → **`0 B, 0`** |
-| `VM_SmallTableFields` | `460.5µ` | `129.7µ` | **-71.84% (3.55x)** | `76.2Ki, 304` → **`0 B, 0`** |
-| `VM_StringOps` | `100.52µ` | `29.86µ` | **-70.30% (3.37x)** | `33.2Ki, 1570` → **`0 B, 0`** |
-| `VM_NumericForWithContext` | `208.75µ` | `63.92µ` | **-69.38% (3.27x)** | `232.3Ki, 929` → **`0 B, 0`** |
-| `VM_NumericForSum` | `183.05µ` | `56.31µ` | **-69.24% (3.25x)** | `232.3Ki, 929` → **`0 B, 0`** |
-| `VM_MetatableIndex` | `143.68µ` | `51.26µ` | **-64.32% (2.80x)** | `37.1Ki, 148` → **`0 B, 0`** |
-| `VM_CallDense` | `136.01µ` | `49.25µ` | **-63.79% (2.76x)** | `44.8Ki, 179` → **`0 B, 0`** |
-| `VM_TailCall` | `38.36µ` | `16.63µ` | **-56.66% (2.31x)** | `14.6Ki, 58` → **`0 B, 0`** |
-| `VM_Fib20` | `1.090m` | `480.3µ` | **-55.93% (2.27x)** | `704 B, 2` → **`0 B, 0`** |
-| `VM_ArrayReadWrite` | `50.37µ` | `23.65µ` | **-53.05% (2.13x)** | `29.3Ki, 117` → **`0 B, 0`** |
-| `VM_NumericArith` | `692.8µ` | `344.7µ` | **-50.24% (2.01x)** | `388.7Ki, 6398` → **`0 B, 0`** |
-| `VM_ClosureUpvalue` | `122.59µ` | `63.47µ` | **-48.23% (1.93x)** | `44.9Ki, 179` → **`0 B, 0`** |
-| `VM_LuaCallsGo` | `64.32µ` | `38.52µ` | **-40.12% (1.67x)** | `21.5Ki, 1054` → `7.8Ki, 1000` |
-| `VM_GoCallsLua` | `53.52n` | `40.51n` | **-24.31% (1.32x)** | `15 B, 1` → `8 B, 1` |
-| **Geomean (19 VM benchmarks)** | **`122.4µ`** | **`39.40µ`** | **-67.82% (~3.11x)** | **15/19 at `0 B/op, 0 allocs/op`** |
+| `VM_IPairs` | `69.42µ` | `7.10µ` | **-89.78% (9.78x)** | `23.3Ki, 2030` → **`0 B, 0`** |
+| `VM_Pairs` | `299.70µ` | `32.30µ` | **-89.22% (9.28x)** | `24.9Ki, 99` → **`0 B, 0`** |
+| `VM_TableCreatePopulate` | `340.18µ` | `55.86µ` | **-83.58% (6.09x)** | `476.4Ki, 8092` → `109.4Ki, 1000` (-77.0% B, -87.6% allocs) |
+| `VM_NumericArith` | `689.0µ` | `124.4µ` | **-81.95% (5.54x)** | `388.6Ki, 6398` → **`0 B, 0`** |
+| `VM_MathCalls` | `298.17µ` | `66.93µ` | **-77.55% (4.45x)** | `91.7Ki, 6179` → **`0 B, 0`** |
+| `VM_MetatableAdd` | `372.55µ` | `86.77µ` | **-76.71% (4.29x)** | `403.7Ki, 5552` → `109.4Ki, 1000` (-72.9% B, -82.0% allocs) |
+| `VM_StringOps` | `111.47µ` | `26.95µ` | **-75.82% (4.14x)** | `33.2Ki, 1570` → **`0 B, 0`** |
+| `VM_SmallTableFields` | `453.1µ` | `112.7µ` | **-75.13% (4.02x)** | `76.2Ki, 304` → **`0 B, 0`** |
+| `VM_BuiltinCalls` | `386.12µ` | `99.05µ` | **-74.35% (3.90x)** | `67.3Ki, 3144` → **`0 B, 0`** |
+| `VM_NumericForSum` | `196.03µ` | `53.18µ` | **-72.87% (3.69x)** | `232.3Ki, 929` → **`0 B, 0`** |
+| `VM_NumericForWithContext` | `200.82µ` | `54.66µ` | **-72.78% (3.67x)** | `232.3Ki, 929` → **`0 B, 0`** |
+| `VM_MetatableIndex` | `138.77µ` | `53.67µ` | **-61.32% (2.59x)** | `37.1Ki, 148` → **`0 B, 0`** |
+| `VM_ArrayReadWrite` | `48.85µ` | `19.07µ` | **-60.96% (2.56x)** | `29.3Ki, 117` → **`0 B, 0`** |
+| `VM_CallDense` | `106.98µ` | `42.55µ` | **-60.23% (2.51x)** | `44.8Ki, 179` → **`0 B, 0`** |
+| `VM_TailCall` | `37.91µ` | `15.17µ` | **-59.97% (2.50x)** | `14.6Ki, 58` → **`0 B, 0`** |
+| `VM_Fib20` | `1.077m` | `437.7µ` | **-59.37% (2.46x)** | `704 B, 2` → **`0 B, 0`** |
+| `VM_ClosureUpvalue` | `116.13µ` | `54.23µ` | **-53.30% (2.14x)** | `44.9Ki, 179` → **`0 B, 0`** |
+| `VM_LuaCallsGo` | `74.95µ` | `40.25µ` | **-46.29% (1.86x)** | `21.5Ki, 1054` → `7.8Ki, 1000` |
+| `VM_GoCallsLua` | `54.64n` | `47.02n` | **-13.95% (1.16x)** | `15 B, 1` → `8 B, 0` |
+| **Geomean (19 VM benchmarks)** | **`123.9µ`** | **`35.18µ`** | **-71.60% (~3.52x)** | **15/19 at `0 B/op, 0 allocs/op`** |
 
 With the optional unboxed Go APIs (`PushNumber` / `GetNumber`):
 
 | Benchmark | `gopher-lua` (boxed) | `gluavm` (unboxed) | Speedup | Allocations |
 |---|---:|---:|---:|---|
-| `GoAPI_LuaCallsGoUnboxed` | `64.32µ` (`21.5Ki, 1054`) | `26.80µ` | **2.40x** | **`0 B/op, 0 allocs/op`** |
-| `GoAPI_GoCallsLuaUnboxed` | `53.52n` (`15 B, 1`) | `27.36n` | **1.96x** | **`0 B/op, 0 allocs/op`** |
+| `GoAPI_LuaCallsGoUnboxed` | `74.95µ` (`21.5Ki, 1054`) | `26.48µ` | **2.83x** | **`0 B/op, 0 allocs/op`** |
+| `GoAPI_GoCallsLuaUnboxed` | `54.64n` (`15 B, 1`) | `28.75n` | **1.90x** | **`0 B/op, 0 allocs/op`** |
 
 ### Third-Party Benchmarks (vs `gopher-lua` and Native C Lua 5.1.5)
 
@@ -65,20 +65,20 @@ Measured on the same 8 P-cores (3-round interleaved median, SHA-256 output verif
 
 | Suite | `Lua 5.1.5` (C) | `gopher-lua` (`75f4976`) | `gluavm` | `gluavm` vs `gopher-lua` | `gluavm` vs `Lua 5.1.5` |
 |---|---:|---:|---:|---:|---:|
-| **CLBG (11 matching scripts, geomean)**\* | `1.00x` | `0.33x` | **`0.77x`** | **2.30x** | **77%** (`78%` incl. `fannkuch`) |
-| `partialsums` (`2000000`) | `0.495s` | `0.912s` | **`0.352s`** | **2.60x** | **1.41x** |
-| `binary-trees` (`13`) | `0.440s` | `0.612s` | **`0.433s`** | **1.42x** | **1.02x** |
-| `nbody` (`300000`) | `0.505s` | `2.210s` | **`0.521s`** | **4.24x** | **97%** |
-| `fannkuch` (`9`)\* | `0.176s` | *(wrong output)* | **`0.189s`** | *(fixed)* | **93%** |
-| `ray` (`6 128`) | `2.043s` | `6.741s` | **`2.312s`** | **2.92x** | **88%** |
-| `recursive-fib` (`34`) | `0.357s` | `1.029s` | **`0.439s`** | **2.34x** | **81%** |
-| `mandelbrot` (`800`) | `0.345s` | `1.186s` | **`0.446s`** | **2.66x** | **77%** |
-| `array3d` (`150`) | `0.614s` | `2.001s` | **`0.863s`** | **2.32x** | **71%** |
-| `spectral-norm` (`600`) | `0.548s` | `2.281s` | **`0.797s`** | **2.86x** | **69%** |
-| `nsieve` (`9`) | `0.570s` | `1.887s` | **`0.876s`** | **2.15x** | **65%** |
-| `fasta` (`300000`) | `0.161s` | `0.598s` | **`0.343s`** | **1.74x** | **47%** |
-| `coroutine-ring` (`1000000`) | `0.059s` | `0.175s` | **`0.128s`** | **1.37x** | **46%** |
-| **SciMark 2.0 (`-small`, composite MFLOPS)** | `83.61` | `27.16` | **`70.29`** | **2.59x** | **84%** |
+| **CLBG (11 matching scripts, geomean)**\* | `1.00x` | `0.33x` | **`0.93x`** | **2.83x** | **93%** (`94%` incl. `fannkuch`) |
+| `partialsums` (`2000000`) | `0.521s` | `1.268s` | **`0.373s`** | **3.40x** | **1.40x** |
+| `nsieve` (`9`) | `0.588s` | `1.778s` | **`0.506s`** | **3.51x** | **1.16x** |
+| `fannkuch` (`9`)\* | `0.185s` | *(wrong output)* | **`0.180s`** | *(fixed)* | **1.03x** |
+| `nbody` (`300000`) | `0.535s` | `2.530s` | **`0.526s`** | **4.81x** | **1.02x** |
+| `ray` (`6 128`) | `2.078s` | `7.649s` | **`2.210s`** | **3.46x** | **94%** |
+| `mandelbrot` (`800`) | `0.359s` | `1.185s` | **`0.385s`** | **3.08x** | **93%** |
+| `spectral-norm` (`600`) | `0.529s` | `1.793s` | **`0.590s`** | **3.04x** | **90%** |
+| `fasta` (`300000`) | `0.161s` | `0.527s` | **`0.185s`** | **2.85x** | **87%** |
+| `array3d` (`150`) | `0.625s` | `2.029s` | **`0.741s`** | **2.74x** | **84%** |
+| `binary-trees` (`13`) | `0.455s` | `0.848s` | **`0.545s`** | **1.55x** | **83%** |
+| `recursive-fib` (`34`) | `0.350s` | `0.937s` | **`0.426s`** | **2.20x** | **82%** |
+| `coroutine-ring` (`1000000`) | `0.064s` | `0.176s` | **`0.092s`** | **1.91x** | **69%** |
+| **SciMark 2.0 (`-small`, composite MFLOPS)** | `85.25` | `29.79` | **`89.70`** | **3.01x** | **1.05x** |
 
 \* Upstream `gopher-lua` produces an incorrect result on `fannkuch` due to a parallel-assignment compiler bug (see [docs/upstream-bugs.md](docs/upstream-bugs.md#11-parallel-assignment-silently-corrupts-data)); `gluavm` matches C Lua 5.1.5 bit-for-bit on all 12 scripts.
 
