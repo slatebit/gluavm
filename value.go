@@ -152,6 +152,8 @@ const (
 
 const (
 	nodeFlagArrayEligible uint8 = 1 << 0
+	nodeFlagWatched       uint8 = 1 << 1 // live string key in a tableFlagWatchedKeys table has a stable slot
+	nodeFlagAutoWatched   uint8 = 1 << 2 // nodeFlagWatched granted automatically on first table-value insert
 )
 
 type hashNode struct {
@@ -191,8 +193,12 @@ const (
 )
 
 const (
-	tableFlagEverDict         uint8 = 1 << 0 // permanently set once a table allocates Dictionary nodes
-	tableFlagExplicitArrayCap uint8 = 1 << 1 // set on positive initial acap; cleared on first auto-growth beyond it
+	tableFlagEverDict          uint8 = 1 << 0 // permanently set once a table allocates Dictionary nodes
+	tableFlagExplicitArrayCap  uint8 = 1 << 1 // set on positive initial acap; cleared on first auto-growth beyond it
+	tableFlagWatchedKeys       uint8 = 1 << 2 // per-node nodeFlagWatched is active on this Dictionary table
+	tableFlagWatchedAll        uint8 = 1 << 3 // all live string keys in this Dictionary table have stable slots
+	tableFlagAutoWatchDisabled uint8 = 1 << 4 // one-shot disarm for automatic table-global watching
+	tableFlagWatchedMask       uint8 = tableFlagWatchedKeys | tableFlagWatchedAll
 )
 
 func isStandardNoMeta(mt LValue) bool {
@@ -225,9 +231,11 @@ type Global struct {
 
 	builtinMts [9]LValue
 	extMts     map[LValueType]LValue
-	tempFiles  []*lFile
-	shapePool  *shapePool
-	gccount    int32
+	tempFiles       []*lFile
+	shapePool       *shapePool
+	gccount         int32
+	inOpenLibs      bool
+	openLibsCreated [numStdlibWatchedModules]*LTable // transient stdlib tables created by active OpenLibs, zeroed on exit
 }
 
 const (
@@ -239,6 +247,15 @@ const (
 	icModeTransition uint32 = icFlagTransition
 	icModeShape      uint32 = icFlagShape
 	icModeProto      uint32 = icFlagShape | icFlagTransition
+
+	// Read-only global IC modes sharing bit 30 (icFlagTransition is write-only on OP_SETTABLEKS).
+	// On OP_GETGLOBALKS: b == 0 encodes 1-hop stable slot; b != 0 encodes 2-hop fused lookup.
+	icModeStableSlot uint32 = icFlagTransition
+	icStableSlotMask uint32 = (1 << 30) - 1
+	icGksShapeBit    uint32 = 1 << 29
+	icGksEnvShift           = 14
+	icGksEnvMask     uint32 = (1 << 15) - 1 // 0..32767
+	icGksModMask     uint32 = (1 << 14) - 1 // 0..16383
 
 	icBitToggle   uint32 = 1 << 12 // toggles 2-way Shape/Proto IC victim slot on 3+ polymorphism
 	icSlotMask    uint32 = 0x3f    // 6 bits: 0..31 live/own-nil/proto slot; 63 = icSlotMissing
@@ -280,27 +297,30 @@ const (
 	icProtoWay0FailMask  uint32 = 3 << icProtoWay0FailShift // [29:28]: 2-bit way 0 validation failure counter
 	icProtoWay0FailStep  uint32 = 1 << icProtoWay0FailShift
 
-	icColdWarmupThreshold uint8 = 4 // defer private IC alloc on cold missing/transition/proto misses
+	icColdWarmupThreshold uint8 = 4   // defer private IC alloc on cold missing/transition/proto misses
+	gksRelearnInterval    uint8 = 16  // hop-2 mismatch interval for fast re-learning (power of two)
+	gksRelearnMask        uint8 = gksRelearnInterval - 1
+	gksDemoteThreshold    uint8 = 144 // cumulative hop-2 mismatches before monotonic 1-hop demotion
 )
 
 type fieldIC struct {
 	protoID uint64
-	a       uint64 // Dict: tb.icID; Shape: shapeID[0]; Transition: fromShapeID; Proto: (recvSID0<<32)|mtSID0
-	b       uint64 // Dict: tb.ver;  Shape: shapeID[1]; Transition: toShapeID;   Proto: (recvSID1<<32)|mtSID1
+	a       uint64 // Dict/StableSlot/GKS: env.icID (or tb.icID); Shape: shapeID[0]; Transition: fromShapeID; Proto: (recvSID0<<32)|mtSID0
+	b       uint64 // Dict: tb.ver; StableSlot: 0; GKS 2-hop: mod.icID or mod.shapeID; Shape: shapeID[1]; Transition: toShapeID; Proto: (recvSID1<<32)|mtSID1
 	pc      uint32
-	data    uint32 // 00: raw Dict slot (<1<<30); 01: Transition; 10: Shape 2-way; 11: Proto 2-way
+	data    uint32 // 00: raw Dict slot (<1<<30); 01: Transition (write PCs) or StableSlot/GKS (read PCs: b==0 1-hop, b!=0 2-hop); 10: Shape 2-way; 11: Proto 2-way
 }
 
 const fieldICSize = 256
 const fieldICMask = fieldICSize - 1
 
 // fieldICTable stores the per-LState 256-entry inline cache alongside 1 byte of
-// cold-path per-slot adaptive mode-switch state (aux) so different IC slots never
-// interfere with each other. entries is at offset 0 so hot-path indexing compiles
-// identically to a plain array pointer. Both fields are pointer-free (GC noscan).
+// cold-path per-slot adaptive state (aux) so different IC slots never interfere
+// with each other. entries is at offset 0 so hot-path indexing compiles identically
+// to a plain array pointer. Both fields are pointer-free (GC noscan).
 type fieldICTable struct {
 	entries [fieldICSize]fieldIC
-	aux     [fieldICSize]uint8 // [7:6]=backoff level (0..3 -> thresh 4<<b), [5:0]=miss count
+	aux     [fieldICSize]uint8 // write/shape PCs: [7:6]=backoff level, [5:0]=miss count; GKS PCs: hop-2 mismatch counter (re-learns at 16..128, monotonically demotes to 1-hop at 144)
 }
 
 // emptyFieldIC is a read-only zeroed IC table shared by newly created coroutines

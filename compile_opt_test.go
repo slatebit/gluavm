@@ -98,6 +98,24 @@ func validateProtoBytecode(t *testing.T, proto *FunctionProto) {
 		case OP_GETGLOBAL, OP_SETGLOBAL:
 			checkReg(pc, a, "GLOBAL.A")
 			checkConst(pc, bx, "GLOBAL.Bx")
+		case OP_GETGLOBALKS:
+			checkReg(pc, a, "GETGLOBALKS.A")
+			checkConst(pc, bx, "GETGLOBALKS.Bx")
+			if _, ok := proto.Constants[bx].(LString); !ok {
+				t.Fatalf("%s pc=%d: GETGLOBALKS global const %d must be LString", proto.SourceName, pc, bx)
+			}
+			if pc+2 >= n {
+				t.Fatalf("%s pc=%d: GETGLOBALKS missing paired GETTABLEKS or successor (len=%d)", proto.SourceName, pc, n)
+			}
+			next := code[pc+1]
+			if opGetOpCode(next) != OP_GETTABLEKS || opGetArgA(next) != a || opGetArgB(next) != a || !opIsK(opGetArgC(next)) {
+				t.Fatalf("%s pc=%d: GETGLOBALKS must be followed by matching GETTABLEKS", proto.SourceName, pc)
+			}
+			ck := opIndexK(opGetArgC(next))
+			checkConst(pc+1, ck, "GETGLOBALKS.pairK")
+			if _, ok := proto.Constants[ck].(LString); !ok {
+				t.Fatalf("%s pc=%d: GETGLOBALKS paired field const %d must be LString", proto.SourceName, pc, ck)
+			}
 		case OP_GETTABLE, OP_GETTABLEKS:
 			checkReg(pc, a, "GETTABLE.A")
 			checkReg(pc, b, "GETTABLE.B")
@@ -267,7 +285,7 @@ func validateProtoBytecode(t *testing.T, proto *FunctionProto) {
 			if opGetArgC(inst) != 0 {
 				checkTarget(pc, pc+2, "LOADBOOL")
 			}
-		case OP_EQ, OP_LT, OP_LE, OP_LTVN, OP_LEVN, OP_TEST, OP_TESTSET, OP_TFORLOOP:
+		case OP_EQ, OP_LT, OP_LE, OP_LTVN, OP_LEVN, OP_TEST, OP_TESTSET, OP_TFORLOOP, OP_GETGLOBALKS:
 			checkTarget(pc, pc+1, opProps[opGetOpCode(inst)].Name+"(next)")
 			checkTarget(pc, pc+2, opProps[opGetOpCode(inst)].Name+"(skip)")
 		}

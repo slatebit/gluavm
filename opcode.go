@@ -110,10 +110,11 @@ const (
 	OP_LEVN      /* A B C   if ((R(B) <= numConsts[C]) ~= A) then pc++    */
 	OP_GETTABLEI  /* A B C   R(A) := R(B)[C] (1 <= C <= 255)               */
 	OP_SETTABLEI  /* A B C   R(A)[B] := RK(C) (1 <= B <= 255)              */
-	OP_NEWRECORD  /* A Bx    R(A) := new record table(RecordLayouts[Bx])   */
-	OP_INITRECORD /* A B C   R(A)[RecordInits[B]] := RK(C)                 */
+	OP_NEWRECORD   /* A Bx    R(A) := new record table(RecordLayouts[Bx])   */
+	OP_INITRECORD  /* A B C   R(A)[RecordInits[B]] := RK(C)                 */
+	OP_GETGLOBALKS /* A Bx    fused fast Gbl[Kst(Bx)][next GETTABLEKS K]    */
 )
-const opCodeMax = OP_INITRECORD
+const opCodeMax = OP_GETGLOBALKS
 
 type opArgMode int
 
@@ -198,6 +199,7 @@ var opProps = []opProp{
 	opProp{"SETTABLEI", false, false, opArgModeU, opArgModeK, opTypeABC},
 	opProp{"NEWRECORD", false, true, opArgModeU, opArgModeN, opTypeABx},
 	opProp{"INITRECORD", false, false, opArgModeU, opArgModeK, opTypeABC},
+	opProp{"GETGLOBALKS", false, true, opArgModeK, opArgModeN, opTypeABx},
 }
 
 func opGetOpCode(inst uint32) int {
@@ -424,6 +426,8 @@ func opToString(inst uint32) string {
 		buf += fmt.Sprintf("; R(%v) := record(layout=%v)", arga, argbx)
 	case OP_INITRECORD:
 		buf += fmt.Sprintf("; R(%v)[init=%v] := RK(%v)", arga, argb, argc)
+	case OP_GETGLOBALKS:
+		buf += fmt.Sprintf("; R(%v) := Gbl[Kst(%v)][next GETTABLEKS K]", arga, argbx)
 	}
 	return buf
 }

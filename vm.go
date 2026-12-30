@@ -95,19 +95,6 @@ func mainLoop(L *LState, baseSp int) {
 				uv.reg.array[uv.index] = v
 			}
 
-		case OP_GETGLOBAL:
-			A = int(inst>>18) & 0xff
-			Bx := int(inst & 0x3ffff)
-			env := cf.Fn.Env
-			icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
-			ic := &L.ic.entries[icIdx]
-			if ic.a == env.icID && ic.b == env.ver && ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icModeMask) == 0 {
-				regArr[lbase+A] = env.nodes[ic.data].val
-				continue
-			}
-			opGetGlobalMissV(L, proto, lbase+A, pc, Bx, icIdx, env)
-			goto reloadAfterOp
-
 		case OP_SETGLOBAL:
 			A = int(inst>>18) & 0xff
 			Bx := int(inst & 0x3ffff)
@@ -1510,6 +1497,58 @@ func mainLoop(L *LState, baseSp int) {
 			cf.Pc = pc
 			opInitRecordV(L, proto, regArr, lbase, A, B, C)
 			goto reloadAfterOp
+
+		case OP_GETGLOBAL:
+			A = int(inst>>18) & 0xff
+			env := cf.Fn.Env
+			ic := &L.ic.entries[((proto.icID<<4)^proto.icID^uint64(pc))&fieldICMask]
+			if ic.a == env.icID && ic.protoID == proto.icID && ic.pc == uint32(pc) {
+				d := ic.data
+				if (d&icModeMask) == icModeStableSlot || ((d&icModeMask) == 0 && ic.b == env.ver) {
+					regArr[lbase+A] = env.nodes[d&icStableSlotMask].val
+					continue
+				}
+			}
+			opGetGlobalMissV(L, proto, lbase+A, pc, int(inst&0x3ffff), env)
+			goto reloadAfterOp
+
+		case OP_GETGLOBALKS:
+			A = int(inst>>18) & 0xff
+			env := cf.Fn.Env
+			ic := &L.ic.entries[((proto.icID<<4)^proto.icID^uint64(pc))&fieldICMask]
+			if ic.a == env.icID && ic.protoID == proto.icID && ic.pc == uint32(pc) {
+				d := ic.data
+				if (d&icModeMask) == icModeStableSlot && ic.b != 0 {
+					v1 := env.nodes[(d>>icGksEnvShift)&icGksEnvMask].val
+					if v1.isTable() {
+						mod := v1.table()
+						if (d & icGksShapeBit) == 0 {
+							if mod.icID == ic.b {
+								regArr[lbase+A] = mod.nodes[d&icGksModMask].val
+								pc++
+								continue
+							}
+						} else if rec := mod.record; rec != nil && rec.shapeID == ic.b {
+							gv := rec.slots[d&icGksModMask]
+							if !gv.isNil() || mod.Metatable == LNil {
+								regArr[lbase+A] = gv
+								pc++
+								continue
+							}
+						}
+					}
+				} else if (d&icModeMask) == icModeStableSlot || ((d&icModeMask) == 0 && ic.b == env.ver) {
+					regArr[lbase+A] = env.nodes[d&icStableSlotMask].val
+					continue
+				}
+			}
+			if r := opGetGlobalKSV(L, proto, lbase+A, pc, int(inst&0x3ffff), env); r != 0 {
+				if r == 2 {
+					pc++
+				}
+				goto reloadAfterOp
+			}
+			continue
 
 		default:
 			opInvalidOpcodeV(L, cf, pc, int(inst>>26))

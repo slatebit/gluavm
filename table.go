@@ -6,7 +6,7 @@ import (
 	"unsafe"
 )
 
-var globalTableICID uint64
+var globalTableICID atomic.Uint64
 
 const defaultArrayCap = 32
 const defaultHashCap = 8
@@ -164,7 +164,42 @@ func (ts tableSparseSorter) Less(i, j int) bool {
 }
 
 func newLTable(acap int, hcap int) *LTable {
-	return newLTableWithID(acap, hcap, atomic.AddUint64(&globalTableICID, 1))
+	return newLTableWithID(acap, hcap, globalTableICID.Add(1))
+}
+
+//go:noinline
+func (tb *LTable) bumpWatchICID() {
+	if tb.icID != 0 {
+		tb.icID = globalTableICID.Add(1)
+	}
+}
+
+// watchedStringNode reports whether a live string node in tb has a stable slot.
+func (tb *LTable) watchedStringNode(n *hashNode) bool {
+	return (tb.flags&tableFlagWatchedAll) != 0 ||
+		((tb.flags&tableFlagWatchedKeys) != 0 && (n.flags&nodeFlagWatched) != 0)
+}
+
+// armWatchedKey marks an existing live string key in a Dictionary table as watched,
+// clearing any auto-watched marker. If expected != nil, the live value must match it.
+func (tb *LTable) armWatchedKey(key string, expected *LTable) bool {
+	if tb.record != nil || tb.icID == 0 || len(tb.nodes) == 0 {
+		return false
+	}
+	v, slot, hit := tb.rawGetStringHashIC(key, hashString(key))
+	if !hit {
+		return false
+	}
+	if expected != nil && (!v.isTable() || v.table() != expected) {
+		return false
+	}
+	n := &tb.nodes[slot]
+	if (n.flags&nodeFlagWatched) != 0 && (n.flags&nodeFlagAutoWatched) == 0 && (tb.flags&tableFlagWatchedKeys) != 0 {
+		return false
+	}
+	n.flags = (n.flags &^ nodeFlagAutoWatched) | nodeFlagWatched
+	tb.flags |= tableFlagWatchedKeys
+	return true
 }
 
 func newLTableWithID(acap int, hcap int, id uint64) *LTable {
@@ -505,6 +540,25 @@ func (tb *LTable) rehashNodes() {
 	tb.initNodes(newCap)
 	nodes := tb.nodes
 	mask := uint32(len(nodes) - 1)
+	if (tb.flags & tableFlagWatchedMask) == 0 {
+		for i := range old {
+			on := &old[i]
+			if on.state == nodeLive {
+				idx := on.hash & mask
+				for nodes[idx].state != nodeEmpty {
+					idx = (idx + 1) & mask
+				}
+				nodes[idx] = *on
+				tb.hashCount++
+				tb.hashUsed++
+				if isPosIntKey(on.key) {
+					tb.intHashCount++
+				}
+			}
+		}
+		return
+	}
+	watchedMoved := false
 	for i := range old {
 		on := &old[i]
 		if on.state == nodeLive {
@@ -513,12 +567,18 @@ func (tb *LTable) rehashNodes() {
 				idx = (idx + 1) & mask
 			}
 			nodes[idx] = *on
+			if !watchedMoved && int(idx) != i && on.key.isString() && tb.watchedStringNode(on) {
+				watchedMoved = true
+			}
 			tb.hashCount++
 			tb.hashUsed++
 			if isPosIntKey(on.key) {
 				tb.intHashCount++
 			}
 		}
+	}
+	if watchedMoved {
+		tb.bumpWatchICID()
 	}
 }
 
@@ -580,6 +640,37 @@ func (tb *LTable) rawGetStringHashV(key string, h uint32) tvalue {
 				return n.val
 			}
 			return valNil
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+// rawGetStringHashWatchIC looks up key in a Dictionary-mode table and returns
+// (val, slot, watched, hit). Callers must only use the returned slot with Dictionary IC.
+func (tb *LTable) rawGetStringHashWatchIC(key string, h uint32) (tvalue, uint32, bool, bool) {
+	if tb.record != nil {
+		return valNil, 0, false, false
+	}
+	nodes := tb.nodes
+	if len(nodes) == 0 {
+		return valNil, 0, false, false
+	}
+	keyBits := tagString | uint64(len(key))
+	keyPtr := unsafe.Pointer(unsafe.StringData(key))
+	mask := uint32(len(nodes) - 1)
+	idx := h & mask
+	for {
+		n := &nodes[idx]
+		st := n.state
+		if st == nodeEmpty {
+			return valNil, 0, false, false
+		}
+		if n.hash == h && n.key.ptr != nil && n.key.bits == keyBits &&
+			(n.key.ptr == keyPtr || len(key) == 0 || unsafe.String((*byte)(n.key.ptr), len(key)) == key) {
+			if st == nodeLive {
+				return n.val, idx, tb.watchedStringNode(n), true
+			}
+			return valNil, 0, false, false
 		}
 		idx = (idx + 1) & mask
 	}
@@ -689,7 +780,22 @@ func (tb *LTable) rawSetStringHashV(key string, h uint32, value tvalue) (uint32,
 			if n.hash == h && n.key.ptr != nil && n.key.bits == keyBits &&
 				(n.key.ptr == keyPtr || len(key) == 0 || unsafe.String((*byte)(n.key.ptr), len(key)) == key) {
 				if st == nodeLive {
+					var bump bool
+					if (tb.flags & tableFlagWatchedAll) != 0 {
+						tb.flags &^= tableFlagWatchedAll
+						bump = true
+					}
+					if (tb.flags&tableFlagWatchedKeys) != 0 && (n.flags&nodeFlagWatched) != 0 {
+						if (n.flags & nodeFlagAutoWatched) != 0 {
+							tb.flags |= tableFlagAutoWatchDisabled
+						}
+						bump = true
+					}
+					if bump {
+						tb.bumpWatchICID()
+					}
 					n.state = nodeDead
+					n.flags = 0
 					n.val = valNil
 					tb.hashCount--
 					tb.ver++
@@ -722,6 +828,7 @@ func (tb *LTable) rawSetStringHashV(key string, h uint32, value tvalue) (uint32,
 				t.val = value
 				t.hash = h
 				t.state = nodeLive
+				t.flags = 0
 				tb.hashCount++
 				tb.ver++
 				tb.removedHigh = 0
@@ -731,10 +838,16 @@ func (tb *LTable) rawSetStringHashV(key string, h uint32, value tvalue) (uint32,
 				tb.rehashNodes()
 				return tb.rawSetStringHashV(key, h, value)
 			}
+			var nflags uint8
+			if (tb.flags&(tableFlagWatchedKeys|tableFlagAutoWatchDisabled)) == tableFlagWatchedKeys &&
+				value.isTable() && (len(key) != 2 || key != "_G") && (len(key) != 7 || key != LoadLibName) {
+				nflags = nodeFlagWatched | nodeFlagAutoWatched
+			}
 			n.key = valString(key)
 			n.val = value
 			n.hash = h
 			n.state = nodeLive
+			n.flags = nflags
 			tb.hashCount++
 			tb.hashUsed++
 			tb.ver++
@@ -746,6 +859,7 @@ func (tb *LTable) rawSetStringHashV(key string, h uint32, value tvalue) (uint32,
 			existed := st == nodeLive
 			if !existed {
 				n.state = nodeLive
+				n.flags = 0
 				tb.hashCount++
 				tb.ver++
 				tb.removedHigh = 0

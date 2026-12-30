@@ -1658,7 +1658,7 @@ func (ls *LState) Remove(index int) {
 
 func (ls *LState) nextTableICID() uint64 {
 	if ls.nextTableID >= ls.maxTableID {
-		end := atomic.AddUint64(&globalTableICID, 4096)
+		end := globalTableICID.Add(4096)
 		ls.nextTableID = end - 4096
 		ls.maxTableID = end
 	}

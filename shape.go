@@ -615,6 +615,35 @@ func (fp *FunctionProto) validateRecordInitsCode() {
 			} else if c >= numRegs {
 				panic("OP_INITRECORD value register out of range")
 			}
+		case OP_GETGLOBALKS:
+			a := opGetArgA(inst)
+			bx := opGetArgBx(inst)
+			if a >= numRegs {
+				panic("OP_GETGLOBALKS register out of range")
+			}
+			if bx >= numK {
+				panic("OP_GETGLOBALKS global constant index out of range")
+			}
+			if _, ok := fp.Constants[bx].(LString); !ok {
+				panic("OP_GETGLOBALKS global key constant must be string")
+			}
+			if pc+2 >= nCode {
+				panic("truncated OP_GETGLOBALKS pair or missing successor")
+			}
+			next := code[pc+1]
+			if opGetOpCode(next) != OP_GETTABLEKS ||
+				opGetArgA(next) != a ||
+				opGetArgB(next) != a ||
+				!opIsK(opGetArgC(next)) {
+				panic("OP_GETGLOBALKS must be followed by matching OP_GETTABLEKS")
+			}
+			ck := opIndexK(opGetArgC(next))
+			if ck >= numK {
+				panic("OP_GETGLOBALKS paired field constant index out of range")
+			}
+			if _, ok := fp.Constants[ck].(LString); !ok {
+				panic("OP_GETGLOBALKS paired field constant must be string")
+			}
 		}
 	}
 }

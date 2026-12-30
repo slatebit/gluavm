@@ -262,24 +262,33 @@ func (ls *LState) Where(level int) string {
 /* table operations {{{ */
 
 func (ls *LState) FindTable(obj *LTable, n string, size int) LValue {
+	v, _ := ls.findTableTrackNew(obj, n, size)
+	return v
+}
+
+func (ls *LState) findTableTrackNew(obj *LTable, n string, size int) (LValue, bool) {
 	names := strings.Split(n, ".")
 	curobj := obj
-	for _, name := range names {
+	createdLeaf := false
+	for i, name := range names {
 		if curobj.Type() != LTTable {
-			return LNil
+			return LNil, false
 		}
 		nextobj := ls.RawGet(curobj, LString(name))
 		if nextobj == LNil {
 			tb := ls.CreateTable(0, size)
 			ls.RawSet(curobj, LString(name), tb)
 			curobj = tb
+			if i == len(names)-1 {
+				createdLeaf = true
+			}
 		} else if nextobj.Type() != LTTable {
-			return LNil
+			return LNil, false
 		} else {
 			curobj = nextobj.(*LTable)
 		}
 	}
-	return curobj
+	return curobj, createdLeaf
 }
 
 /* }}} */
@@ -294,7 +303,8 @@ func (ls *LState) registerModuleFast(name string, funcs map[string]LGFunction, f
 	tb := ls.FindTable(ls.Get(RegistryIndex).(*LTable), "_LOADED", 1)
 	mod := ls.GetField(tb, name)
 	if mod.Type() != LTTable {
-		newmod := ls.FindTable(ls.Get(GlobalsIndex).(*LTable), name, len(funcs))
+		global := ls.Get(GlobalsIndex).(*LTable)
+		newmod, created := ls.findTableTrackNew(global, name, len(funcs))
 		if newmodtb, ok := newmod.(*LTable); !ok {
 			ls.RaiseError("name conflict for module(%v)", name)
 		} else {
@@ -306,6 +316,21 @@ func (ls *LState) registerModuleFast(name string, funcs map[string]LGFunction, f
 					}
 				}
 				newmodtb.RawSetString(fname, lfn)
+			}
+			if created && newmodtb != global && name != LoadLibName && name != "_G" {
+				if ls.G != nil && ls.G.inOpenLibs {
+					if idx := stdlibWatchedLibIndex(name); idx >= 0 {
+						ls.G.openLibsCreated[idx] = newmodtb
+					}
+				} else {
+					if newmodtb.record == nil && newmodtb.icID != 0 && len(newmodtb.nodes) > 0 {
+						newmodtb.flags |= tableFlagWatchedAll
+						newmodtb.ver++
+					}
+					if !strings.ContainsRune(name, '.') && global.armWatchedKey(name, newmodtb) {
+						global.ver++
+					}
+				}
 			}
 			ls.SetField(tb, name, newmodtb)
 			return newmodtb

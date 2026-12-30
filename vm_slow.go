@@ -65,6 +65,38 @@ func icAuxBump(aux *uint8) bool {
 }
 
 //go:noinline
+func (ls *LState) storeGksEntry(icIdx uint64, protoID uint64, pc uint32, a, b uint64, data uint32, auxVal uint8) {
+	if protoID == 0 || a == 0 {
+		return
+	}
+	tbl := ls.ensurePrivateIC()
+	tbl.aux[icIdx] = auxVal
+	tbl.entries[icIdx] = fieldIC{
+		protoID: protoID,
+		a:       a,
+		b:       b,
+		pc:      pc,
+		data:    data,
+	}
+}
+
+//go:noinline
+func (ls *LState) storeStableSlotFieldIC(icIdx uint64, tbID, protoID uint64, pc uint32, slot uint32) {
+	if tbID == 0 || protoID == 0 || (slot&icModeMask) != 0 {
+		return
+	}
+	tbl := ls.ensurePrivateIC()
+	tbl.aux[icIdx] = 0
+	tbl.entries[icIdx] = fieldIC{
+		protoID: protoID,
+		a:       tbID,
+		b:       0,
+		pc:      pc,
+		data:    icModeStableSlot | slot,
+	}
+}
+
+//go:noinline
 func (ls *LState) storeDictFieldIC(icIdx uint64, tbID, protoID uint64, pc uint32, ver uint64, slot uint32) {
 	if tbID == 0 || protoID == 0 || (slot&icModeMask) != 0 {
 		return
@@ -186,8 +218,9 @@ func (ls *LState) storeShapeLowPrioFieldIC(icIdx uint64, shapeID, protoID uint64
 	ic := &tbl.entries[icIdx]
 	if ic.protoID == protoID && ic.pc == pc {
 		mode := ic.data & icModeMask
-		if mode == icModeDict {
-			// Do not clobber an active positive Dictionary IC at the same PC for a nil/missing read.
+		if mode == icModeDict || mode == icModeStableSlot {
+			// Do not clobber an active positive Dictionary/StableSlot/GKS IC
+			// at the same PC for a nil/missing read.
 			return
 		}
 		if mode == icModeProto {
@@ -564,6 +597,10 @@ func opGetTableKSMissV(L *LState, proto *FunctionProto, lbase, A, pc int, icIdx 
 		if slot, ok := rec.shape.lookup(key, h); ok {
 			if v := rec.slots[slot]; !v.isNil() {
 				L.storeShapeFieldIC(icIdx, sid, proto.icID, uint32(pc), uint32(slot))
+				if pc >= 2 && opGetOpCode(proto.Code[pc-2]) == OP_GETGLOBALKS &&
+					L.ic.aux[((proto.icID<<4)^proto.icID^uint64(pc-1))&fieldICMask] < gksDemoteThreshold {
+					L.tryPromotePairedGks(proto, pc, tb, sid, uint32(slot), true)
+				}
 				L.reg.array[lbase+A] = v
 				return L.reg.array, L.currentFrame
 			}
@@ -664,6 +701,10 @@ func opGetTableKSMissV(L *LState, proto *FunctionProto, lbase, A, pc int, icIdx 
 	} else if tb.hashCount > 0 {
 		if v, slot, hit := tb.rawGetStringHashIC(key, h); hit {
 			L.storeDictFieldIC(icIdx, tb.icID, proto.icID, uint32(pc), tb.ver, slot)
+			if (tb.flags&tableFlagWatchedAll) != 0 && pc >= 2 && opGetOpCode(proto.Code[pc-2]) == OP_GETGLOBALKS &&
+				L.ic.aux[((proto.icID<<4)^proto.icID^uint64(pc-1))&fieldICMask] < gksDemoteThreshold {
+				L.tryPromotePairedGks(proto, pc, tb, tb.icID, slot, false)
+			}
 			L.reg.array[lbase+A] = v
 			return L.reg.array, L.currentFrame
 		}
@@ -786,26 +827,268 @@ func opSetTableKSMissV(L *LState, proto *FunctionProto, pc int, icIdx uint64, tb
 	return L.reg.array, L.currentFrame
 }
 
+// tryPromotePairedGks upgrades a preceding 1-hop StableSlot OP_GETGLOBALKS IC entry
+// directly into a validated 2-hop entry when its paired OP_GETTABLEKS installs a
+// fusable own-field IC, avoiding destructive invalidation thrashing on mixed sites.
+//
 //go:noinline
-func opGetGlobalMissV(L *LState, proto *FunctionProto, dst, pc, Bx int, icIdx uint64, env *LTable) ([]tvalue, *callFrame) {
+func (ls *LState) tryPromotePairedGks(proto *FunctionProto, pc int, tb *LTable, modID uint64, modSlot uint32, isShape bool) {
+	if pc < 2 || proto.icID == 0 || modID == 0 || modSlot > icGksModMask {
+		return
+	}
+	if opGetOpCode(proto.Code[pc-2]) != OP_GETGLOBALKS {
+		return
+	}
+	gksKeyPC := pc - 1
+	gksIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(gksKeyPC)) & fieldICMask
+	gksIC := &ls.ic.entries[gksIdx]
+	if gksIC.protoID != proto.icID || gksIC.pc != uint32(gksKeyPC) ||
+		(gksIC.data&icModeMask) != icModeStableSlot || gksIC.b != 0 {
+		return
+	}
+	prevAux := ls.ic.aux[gksIdx]
+	if prevAux >= gksDemoteThreshold {
+		// Site already demoted after persistent hop-2 polymorphism: keep inline 1-hop stable.
+		return
+	}
+	cf := ls.currentFrame
+	if cf == nil || cf.Fn == nil {
+		return
+	}
+	env := cf.Fn.Env
+	if env == nil || env.record != nil || env.icID == 0 || gksIC.a != env.icID {
+		return
+	}
+	envSlot := gksIC.data & icStableSlotMask
+	if envSlot > icGksEnvMask || uint(envSlot) >= uint(len(env.nodes)) {
+		return
+	}
+	n := &env.nodes[envSlot]
+	if n.state != nodeLive || !env.watchedStringNode(n) || !n.val.isTable() || n.val.table() != tb {
+		return
+	}
+	data := icModeStableSlot | (envSlot << icGksEnvShift) | modSlot
+	if isShape {
+		data |= icGksShapeBit
+	}
+	ls.storeGksEntry(gksIdx, proto.icID, uint32(gksKeyPC), env.icID, modID, data, prevAux)
+}
+
+// pairedICHasOtherTarget reports whether the paired OP_GETTABLEKS at pc+1 already
+// holds a positive live IC for a target other than modID, indicating that this site
+// was already polymorphic before its OP_GETGLOBALKS bucket was evicted.
+func (ls *LState) pairedICHasOtherTarget(proto *FunctionProto, pc int, modID uint64, isShape bool) bool {
+	pairPC := pc + 1
+	pairIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pairPC)) & fieldICMask
+	pair := &ls.ic.entries[pairIdx]
+	if pair.protoID != proto.icID || pair.pc != uint32(pairPC) {
+		return false
+	}
+	mode := pair.data & icModeMask
+	if mode == icModeDict {
+		return pair.a != 0 && (isShape || pair.a != modID)
+	}
+	if mode == icModeShape {
+		pos0 := pair.a != 0 && (pair.data&icWay0LowPrio) == 0 && (pair.data&icSlotMask) != icSlotMissing
+		pos1 := pair.b != 0 && (pair.data&icWay1LowPrio) == 0 && ((pair.data>>icSlot1Shift)&icSlotMask) != icSlotMissing
+		if !isShape {
+			return pos0 || pos1
+		}
+		return (pos0 && pair.a != modID) || (pos1 && pair.b != modID)
+	}
+	return false
+}
+
+// opGetGlobalKSV executes the out-of-line fallback for OP_GETGLOBALKS after the
+// inline fast path confirmed a miss or a hop-2 guard mismatch.
+// Return codes: 0 = 1-hop fast fallback (no reload),
+// 1 = slow 1-hop (reload regArr/cf), 2 = slow 2-hop (skip GETTABLEKS + reload).
+//
+//go:noinline
+func opGetGlobalKSV(L *LState, proto *FunctionProto, dst, pc, Bx int, env *LTable) int {
+	if env.record != nil {
+		opGetGlobalMissV(L, proto, dst, pc, Bx, env)
+		return 1
+	}
+	if env.icID == 0 {
+		key := proto.stringConstants[Bx]
+		h := proto.strConstHashes[Bx]
+		if v := env.rawGetStringHashV(key, h); !v.isNil() {
+			L.reg.array[dst] = v
+			return 0
+		}
+		if env.Metatable != LNil {
+			L.currentFrame.Pc = pc
+			v := L.getFieldStringHashV(valTable(env), key, h)
+			L.reg.array[dst] = v
+			return 1
+		}
+		setSlotNil(&L.reg.array[dst])
+		return 0
+	}
+	icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
+	ic := &L.ic.entries[icIdx]
+	if ic.a == env.icID && ic.protoID == proto.icID && ic.pc == uint32(pc) {
+		d := ic.data
+		if (d&icModeMask) == icModeStableSlot && ic.b != 0 {
+			envSlot := (d >> icGksEnvShift) & icGksEnvMask
+			L.reg.array[dst] = env.nodes[envSlot].val
+			aux := L.ic.aux[icIdx]
+			aux++
+			L.ic.aux[icIdx] = aux
+			if aux >= gksDemoteThreshold {
+				// Monotonic demotion after persistent hop-2 target polymorphism:
+				// drop to inline 1-hop StableSlot so paired OP_GETTABLEKS IC handles
+				// all batch sizes and target mixes without periodic resonance.
+				ic.b = 0
+				ic.data = icModeStableSlot | envSlot
+				return 0
+			}
+			if (aux & gksRelearnMask) == 0 {
+				if opGetGlobalKSMissV(L, proto, dst, pc, Bx, icIdx, env) {
+					return 2
+				}
+				return 1
+			}
+			return 0
+		}
+		if (d & icModeMask) == 0 {
+			// Unwatched Dictionary 1-hop IC missed due to env.ver churn: revalidate original slot in-place.
+			nodes := env.nodes
+			if uint(d) < uint(len(nodes)) {
+				n := &nodes[d]
+				key := proto.stringConstants[Bx]
+				h := proto.strConstHashes[Bx]
+				keyBits := tagString | uint64(len(key))
+				if n.state == nodeLive && n.hash == h && n.key.ptr != nil && n.key.bits == keyBits &&
+					(n.key.ptr == unsafe.Pointer(unsafe.StringData(key)) || len(key) == 0 || unsafe.String((*byte)(n.key.ptr), len(key)) == key) {
+					if !env.watchedStringNode(n) {
+						ic.b = env.ver
+						L.reg.array[dst] = n.val
+						return 0
+					}
+				}
+			}
+		}
+	}
+	if opGetGlobalKSMissV(L, proto, dst, pc, Bx, icIdx, env) {
+		return 2
+	}
+	return 1
+}
+
+//go:noinline
+func opGetGlobalKSMissV(L *LState, proto *FunctionProto, dst, pc, Bx int, icIdx uint64, env *LTable) bool {
+	key1 := proto.stringConstants[Bx]
+	h1 := proto.strConstHashes[Bx]
+	v1, envSlot, envWatched, hit1 := env.rawGetStringHashWatchIC(key1, h1)
+	if !hit1 {
+		if env.Metatable != LNil {
+			L.currentFrame.Pc = pc
+			v1 = L.getFieldStringHashV(valTable(env), key1, h1)
+			L.reg.array[dst] = v1
+			return false
+		}
+		L.reg.array[dst] = valNil
+		return false
+	}
+	ic := &L.ic.entries[icIdx]
+	evicted := ic.protoID != proto.icID || ic.pc != uint32(pc)
+	var prevAux uint8
+	if !evicted && ic.a == env.icID && (ic.data&icModeMask) == icModeStableSlot && ic.b != 0 {
+		prevAux = L.ic.aux[icIdx]
+	}
+	if envWatched && env.icID != 0 && proto.icID != 0 && envSlot <= icGksEnvMask && v1.isTable() {
+		mod := v1.table()
+		c := opIndexK(opGetArgC(proto.Code[pc]))
+		key2 := proto.stringConstants[c]
+		h2 := proto.strConstHashes[c]
+		if rec := mod.record; rec != nil {
+			if rec.shapeID != 0 {
+				if modSlot, ok := rec.shape.lookup(key2, h2); ok && uint32(modSlot) <= icGksModMask {
+					v2 := rec.slots[modSlot]
+					if !v2.isNil() || mod.Metatable == LNil {
+						if evicted && L.pairedICHasOtherTarget(proto, pc, rec.shapeID, true) {
+							L.storeGksEntry(icIdx, proto.icID, uint32(pc), env.icID, 0, icModeStableSlot|envSlot, gksDemoteThreshold)
+						} else {
+							L.storeGksEntry(icIdx, proto.icID, uint32(pc), env.icID, rec.shapeID,
+								icModeStableSlot|icGksShapeBit|(envSlot<<icGksEnvShift)|uint32(modSlot), prevAux)
+						}
+						L.reg.array[dst] = v2
+						return true
+					}
+				}
+			}
+		} else if (mod.flags&tableFlagWatchedAll) != 0 && mod.icID != 0 {
+			if v2, modSlot, hit2 := mod.rawGetStringHashIC(key2, h2); hit2 && modSlot <= icGksModMask {
+				if evicted && L.pairedICHasOtherTarget(proto, pc, mod.icID, false) {
+					L.storeGksEntry(icIdx, proto.icID, uint32(pc), env.icID, 0, icModeStableSlot|envSlot, gksDemoteThreshold)
+				} else {
+					L.storeGksEntry(icIdx, proto.icID, uint32(pc), env.icID, mod.icID,
+						icModeStableSlot|(envSlot<<icGksEnvShift)|modSlot, prevAux)
+				}
+				L.reg.array[dst] = v2
+				return true
+			}
+		}
+	}
+	if env.icID != 0 && proto.icID != 0 {
+		if envWatched && envSlot <= icStableSlotMask {
+			L.storeGksEntry(icIdx, proto.icID, uint32(pc), env.icID, 0, icModeStableSlot|envSlot, prevAux)
+		} else if (envSlot & icModeMask) == 0 {
+			L.storeGksEntry(icIdx, proto.icID, uint32(pc), env.icID, env.ver, envSlot, 0)
+		}
+	}
+	L.reg.array[dst] = v1
+	return false
+}
+
+//go:noinline
+func opGetGlobalMissV(L *LState, proto *FunctionProto, dst, pc, Bx int, env *LTable) {
+	icIdx := ((proto.icID << 4) ^ proto.icID ^ uint64(pc)) & fieldICMask
 	if env.record == nil {
 		key := proto.stringConstants[Bx]
 		h := proto.strConstHashes[Bx]
-		v, slot, hit := env.rawGetStringHashIC(key, h)
+		if env.icID != 0 && proto.icID != 0 {
+			ic := &L.ic.entries[icIdx]
+			if ic.a == env.icID && ic.protoID == proto.icID && ic.pc == uint32(pc) && (ic.data&icModeMask) == 0 {
+				slot := ic.data
+				nodes := env.nodes
+				if uint(slot) < uint(len(nodes)) {
+					n := &nodes[slot]
+					keyBits := tagString | uint64(len(key))
+					if n.state == nodeLive && n.hash == h && n.key.ptr != nil && n.key.bits == keyBits &&
+						(n.key.ptr == unsafe.Pointer(unsafe.StringData(key)) || len(key) == 0 || unsafe.String((*byte)(n.key.ptr), len(key)) == key) {
+						if env.watchedStringNode(n) {
+							ic.b = 0
+							ic.data = icModeStableSlot | slot
+						} else {
+							ic.b = env.ver
+						}
+						L.reg.array[dst] = n.val
+						return
+					}
+				}
+			}
+		}
+		v, slot, watched, hit := env.rawGetStringHashWatchIC(key, h)
 		if hit {
-			L.storeDictFieldIC(icIdx, env.icID, proto.icID, uint32(pc), env.ver, slot)
+			if watched {
+				L.storeStableSlotFieldIC(icIdx, env.icID, proto.icID, uint32(pc), slot)
+			} else {
+				L.storeDictFieldIC(icIdx, env.icID, proto.icID, uint32(pc), env.ver, slot)
+			}
 			L.reg.array[dst] = v
-			return L.reg.array, L.currentFrame
+			return
 		}
 		if env.Metatable != LNil {
 			L.currentFrame.Pc = pc
 			v = L.getFieldStringHashV(valTable(env), key, h)
-			arr := L.reg.array
-			arr[dst] = v
-			return arr, L.currentFrame
+			L.reg.array[dst] = v
+			return
 		}
 		L.reg.array[dst] = v
-		return L.reg.array, L.currentFrame
+		return
 	}
 	rec := env.record
 	L.currentFrame.Pc = pc
@@ -825,12 +1108,12 @@ func opGetGlobalMissV(L *LState, proto *FunctionProto, dst, pc, Bx int, icIdx ui
 			if slot != icSlotMissing {
 				if v := rec.slots[slot]; !v.isNil() {
 					L.reg.array[dst] = v
-					return L.reg.array, L.currentFrame
+					return
 				}
 			}
 			if env.Metatable == LNil {
 				setSlotNil(&L.reg.array[dst])
-				return L.reg.array, L.currentFrame
+				return
 			}
 			key := proto.stringConstants[Bx]
 			h := proto.strConstHashes[Bx]
@@ -839,20 +1122,19 @@ func opGetGlobalMissV(L *LState, proto *FunctionProto, dst, pc, Bx int, icIdx ui
 					mi := mt.fastMetaV(mmIndex, "__index", mmHashIndex)
 					if mi.isNil() {
 						setSlotNil(&L.reg.array[dst])
-						return L.reg.array, L.currentFrame
+						return
 					}
 					if mi.isTable() {
 						if mv := mi.table().rawGetStringHashV(key, h); !mv.isNil() {
 							L.reg.array[dst] = mv
-							return L.reg.array, L.currentFrame
+							return
 						}
 					}
 				}
 			}
 			v := L.getFieldStringHashV(valTable(env), key, h)
-			arr := L.reg.array
-			arr[dst] = v
-			return arr, L.currentFrame
+			L.reg.array[dst] = v
+			return
 		}
 	}
 	key := proto.stringConstants[Bx]
@@ -861,7 +1143,7 @@ func opGetGlobalMissV(L *LState, proto *FunctionProto, dst, pc, Bx int, icIdx ui
 		if v := rec.slots[slot]; !v.isNil() {
 			L.storeShapeFieldIC(icIdx, sid, proto.icID, uint32(pc), uint32(slot))
 			L.reg.array[dst] = v
-			return L.reg.array, L.currentFrame
+			return
 		}
 		L.storeShapeLowPrioFieldIC(icIdx, sid, proto.icID, uint32(pc), uint32(slot))
 	} else {
@@ -869,12 +1151,10 @@ func opGetGlobalMissV(L *LState, proto *FunctionProto, dst, pc, Bx int, icIdx ui
 	}
 	if env.Metatable == LNil {
 		setSlotNil(&L.reg.array[dst])
-		return L.reg.array, L.currentFrame
+		return
 	}
 	v := L.getFieldStringHashV(valTable(env), key, h)
-	arr := L.reg.array
-	arr[dst] = v
-	return arr, L.currentFrame
+	L.reg.array[dst] = v
 }
 
 //go:noinline

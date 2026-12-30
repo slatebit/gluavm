@@ -1495,7 +1495,7 @@ func compileExpr(context *funcContext, reg int, expr ast.Expr, ec *expcontext) i
 		c := reg
 		compileExprWithKMVPropagation(context, ex.Key, &reg, &c)
 		opcode := OP_GETTABLE
-		if _, ok := ex.Key.(*ast.StringExpr); ok {
+		if keyStr, ok := ex.Key.(*ast.StringExpr); ok {
 			opcode = OP_GETTABLEKS
 			if !opIsK(c) {
 				// Preserve the LOADK slot write (e.g. generic-for hidden slots visible to
@@ -1503,6 +1503,15 @@ func compileExpr(context *funcContext, reg int, expr ast.Expr, ec *expcontext) i
 				if last := code.Last(); opGetOpCode(last) == OP_LOADK && opGetArgA(last) == c {
 					if cindex := opGetArgBx(last); cindex <= opMaxIndexRk {
 						c = opRkAsk(cindex)
+					}
+				}
+			} else if a == b && code.pc > 0 {
+				if ident, isIdent := ex.Object.(*ast.IdentExpr); isIdent &&
+					getIdentRefType(context, context, ident) == ecGlobal &&
+					sline(ident) == sline(keyStr) &&
+					code.lines[code.LastPC()] == sline(ex) {
+					if last := code.Last(); opGetOpCode(last) == OP_GETGLOBAL && opGetArgA(last) == a {
+						code.SetOpCode(code.LastPC(), OP_GETGLOBALKS)
 					}
 				}
 			}
